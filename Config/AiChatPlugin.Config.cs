@@ -335,7 +335,7 @@ public sealed partial class AiChatPlugin
             // 页面上改了技能后只替换 skill 工具，不重建其他工具，进行中的对话不受影响。
             _skillStore.Changed += () =>
             {
-                if (_config.ToolUse.Enabled && _config.Skills.Enabled) _tools.ReplaceSkills(new SkillTool(_skillStore.All));
+                if (_config.ToolUse.Enabled && _config.Skills.Enabled) _tools.ReplaceSkills(new SkillTool(_skillStore.All, _skillStore.Env));
             };
             _timerScheduler = new TimerScheduler(pluginRoot,
                 () => _config.ToolUse.Enabled && _config.ToolUse.TimerTool.Enabled, SendTimerAsync,
@@ -364,7 +364,7 @@ public sealed partial class AiChatPlugin
         var migratedSkills = _skillStore.MigrateLegacy(_config.Skills.Entries);
         if (migratedSkills > 0)
             BotLog.Info($"[AiChat] 已把 config.toml 中的 {migratedSkills} 个技能迁移到 {_skillStore.DirectoryPath}，之后在 Dashboard 的技能页面管理；配置文件里的 [[skills.entries]] 可以删掉。");
-        _tools = ChatToolRegistry.Create(_config, SummarizeFetchedPageAsync, _skillStore.All);
+        _tools = ChatToolRegistry.Create(_config, SummarizeFetchedPageAsync, _skillStore.All, CurrentSkillEnv);
         UpdateMcpHub();
         _ = _cache.CleanupAsync();
 

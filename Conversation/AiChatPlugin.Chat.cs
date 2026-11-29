@@ -225,7 +225,7 @@ public sealed partial class AiChatPlugin
                         string.Join(" ", item.Turn.Parts.OfType<TextPart>().Select(text => text.Text)).Take(160).Aggregate("", (a, ch) => a + ch)));
                 var downloads = new DownloadedFiles(() => Context.CreateTempDirectory(TimeSpan.FromHours(1)).Path);
                 using var downloadFetch = _config.ToolUse.Enabled && _config.ToolUse.HttpFetch.Enabled
-                    ? new HttpFetchTool(_config.ToolUse.HttpFetch, SummarizeFetchedPageAsync, downloads: downloads, proxy: _config.Network.HttpProxy) : null;
+                    ? new HttpFetchTool(_config.ToolUse.HttpFetch, SummarizeFetchedPageAsync, downloads: downloads, proxy: _config.Network.HttpProxy, env: CurrentSkillEnv) : null;
                 using var sendFile = !_config.ToolUse.Enabled || (!_config.ToolUse.HttpFetch.Enabled && !_config.ToolUse.ConversationTools) ? null : new SendDownloadedFileTool(downloads, async (file, asImage, token) =>
                 {
                     token.ThrowIfCancellationRequested();

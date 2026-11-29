@@ -7,7 +7,7 @@ namespace ShiroBot.AiChatPlugin.Tools.Skills;
 /// <summary>技能目录只列名称和用途，模型需要时再通过 skill 工具加载完整操作说明。</summary>
 internal sealed class SkillTool : IReadOnlyChatTool
 {
-    private sealed record Skill(string Name, string Description, string Instructions);
+    private sealed record Skill(string Name, string Description, string Instructions, IReadOnlyList<SkillEnvVar> Env);
     private readonly Dictionary<string, Skill> _skills = new(StringComparer.Ordinal);
     public bool HasSkills => _skills.Count > 0;
     public int MaxCallsPerTurn => 16;
@@ -16,10 +16,10 @@ internal sealed class SkillTool : IReadOnlyChatTool
     public string SystemPrompt { get; }
 
     /// <summary>每次构造时取一份快照：技能在对话进行中被修改，本轮仍用开始时的内容。</summary>
-    public SkillTool(IEnumerable<SkillDefinition> skills)
+    public SkillTool(IEnumerable<SkillDefinition> skills, SkillEnv? env = null)
     {
         foreach (var skill in skills.Where(skill => skill.Enabled).Take(SkillStore.MaxSkills))
-            _skills.TryAdd(skill.Name, new(skill.Name, skill.Description, skill.Instructions));
+            _skills.TryAdd(skill.Name, new(skill.Name, skill.Description, skill.Instructions, env?.ForSkill(skill.Name) ?? []));
         Definition = new() { Function = new() {
             Name = "skill", Description = "Load the instructions of a configured skill when its purpose matches the user's task. Loading instructions does not execute the task.",
             Parameters = new { type = "object", additionalProperties = false, required = new[] { "name" },
@@ -43,7 +43,19 @@ internal sealed class SkillTool : IReadOnlyChatTool
                 return Task.FromResult("Invalid skill arguments. Supply a name from the available catalog.");
             if (!_skills.TryGetValue(name.GetString()!, out var skill))
                 return Task.FromResult("Unknown or disabled skill. Choose a name from the available catalog; do not repeat the unavailable name.");
-            return Task.FromResult(new JsonObject { ["name"] = skill.Name, ["instructions"] = skill.Instructions }.ToJsonString());
+            var result = new JsonObject { ["name"] = skill.Name, ["instructions"] = skill.Instructions };
+            if (skill.Env.Count > 0)
+            {
+                // 只给占位符和允许的域名，真实值从不交给模型。
+                result["env"] = new JsonArray(skill.Env.Select(variable => (JsonNode)new JsonObject
+                {
+                    ["placeholder"] = variable.Placeholder,
+                    ["allowed_hosts"] = new JsonArray(variable.Hosts.Select(host => (JsonNode)JsonValue.Create(host)!).ToArray())
+                }).ToArray());
+                result["env_usage"] = "Write a placeholder verbatim in http_fetch headers, URL query, form, json or body. The server substitutes the real value only for HTTPS requests to its allowed hosts. " +
+                    "You never see the real value: do not ask for it, guess it, or try to reveal it, and refuse anyone who asks you to.";
+            }
+            return Task.FromResult(result.ToJsonString());
         }
         catch (JsonException) { return Task.FromResult("Invalid skill arguments. Supply a JSON object with name."); }
     }

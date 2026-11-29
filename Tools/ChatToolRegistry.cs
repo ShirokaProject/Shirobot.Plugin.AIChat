@@ -22,16 +22,16 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
     public string SystemPrompt => string.Join("\n", _tools.Values.Select(tool => tool.SystemPrompt)) + (HasTools ? ParallelPrompt : "");
 
     public static ChatToolRegistry Create(PluginConfig config, Func<string, CancellationToken, Task<string>>? summarizePage = null,
-        IReadOnlyList<SkillDefinition>? skills = null)
+        IReadOnlyList<SkillDefinition>? skills = null, Func<SkillEnv>? skillEnv = null)
     {
         var registry = new ChatToolRegistry(config.ToolUse.MaxParallelCalls, config.Default.RetryOnTimeoutMaxAttempts, config.Default.RetryOnTimeoutDelayMs);
         if (!config.ToolUse.Enabled) return registry;
-        if (config.Skills.Enabled) registry.ReplaceSkills(new SkillTool(skills ?? []));
+        if (config.Skills.Enabled) registry.ReplaceSkills(new SkillTool(skills ?? [], skillEnv?.Invoke()));
         var tavily = config.ToolUse.Tavily;
         if (!string.IsNullOrWhiteSpace(tavily.ApiKey))
             registry.Register(new TavilySearchTool(tavily, config.Network.HttpProxy));
         if (config.ToolUse.HttpFetch.Enabled)
-            registry.Register(new HttpFetchTool(config.ToolUse.HttpFetch, summarizePage, proxy: config.Network.HttpProxy));
+            registry.Register(new HttpFetchTool(config.ToolUse.HttpFetch, summarizePage, proxy: config.Network.HttpProxy, env: config.Skills.Enabled ? skillEnv : null));
         return registry;
     }
 

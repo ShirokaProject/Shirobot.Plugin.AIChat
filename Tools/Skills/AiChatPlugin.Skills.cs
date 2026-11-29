@@ -7,6 +7,9 @@ namespace ShiroBot.AiChatPlugin;
 /// <summary>Dashboard 的“AI 技能”页面：网页在 Web/skills，操作都经过这里校验后写入 data/skills。</summary>
 public sealed partial class AiChatPlugin
 {
+    /// <summary>技能关闭时不提供任何环境变量，占位符不会被替换。</summary>
+    private SkillEnv CurrentSkillEnv() => _config.ToolUse.Enabled && _config.Skills.Enabled ? _skillStore.Env : SkillEnv.Empty;
+
     private void RegisterSkillsPage() =>
         Context.Dashboard.AddWebPage("skills", "AI 技能", new DashboardWebPage(typeof(AiChatPlugin).Assembly, "web/skills/")
         {
@@ -36,6 +39,8 @@ public sealed partial class AiChatPlugin
                 "import" => ImportSkill(Arg("content"), Flag("overwrite", false)),
                 "export" => ExportSkill(Arg("name")),
                 "reload" => ReloadSkills(),
+                "env_get" => EnvJson(_skillStore.GetEnv(Arg("name"))),
+                "env_save" => EnvJson(_skillStore.SaveEnv(Arg("name"), ParseEnvInputs(arguments?["vars"]))),
                 _ => throw new ArgumentException("未知操作。")
             };
             return Task.FromResult(result);
@@ -58,16 +63,38 @@ public sealed partial class AiChatPlugin
         }
     };
 
-    private static JsonObject SkillJson(SkillDefinition skill, bool full)
+    private JsonObject SkillJson(SkillDefinition skill, bool full)
     {
         var json = new JsonObject
         {
             ["name"] = skill.Name, ["description"] = skill.Description, ["enabled"] = skill.Enabled,
             ["folder"] = skill.Folder, ["instructions_chars"] = skill.Instructions.Length,
+            ["env_count"] = _skillStore.EnvCount(skill.Folder),
             ["modified"] = skill.Modified == default ? null : skill.Modified.ToUnixTimeMilliseconds()
         };
         if (full) json["instructions"] = skill.Instructions;
         return json;
+    }
+
+    /// <summary>页面只拿到变量名、域名和打码后的值，真实值不离开服务端。</summary>
+    private static JsonObject EnvJson(IReadOnlyList<SkillEnvVar> vars) => new()
+    {
+        ["vars"] = new JsonArray(vars.Select(variable => (JsonNode)new JsonObject
+        {
+            ["name"] = variable.Name, ["placeholder"] = variable.Placeholder,
+            ["hosts"] = new JsonArray(variable.Hosts.Select(host => (JsonNode)JsonValue.Create(host)!).ToArray()),
+            ["masked"] = variable.Value.Length >= 16 ? "••••" + variable.Value[^4..] : "••••"
+        }).ToArray()),
+        ["limits"] = new JsonObject { ["vars"] = SkillStore.MaxEnvVars, ["hosts"] = SkillStore.MaxEnvHosts, ["value"] = SkillStore.MaxEnvValue }
+    };
+
+    private static List<SkillEnvInput> ParseEnvInputs(JsonNode? node)
+    {
+        if (node is not JsonArray array) throw new ArgumentException("环境变量格式不对，请刷新页面。");
+        return array.Select(item => new SkillEnvInput(
+            item?["name"]?.GetValue<string>() ?? "",
+            item?["value"]?.GetValue<string>(),
+            (item?["hosts"]?.GetValue<string>() ?? "").Split([',', ' ', '\n', '\r', '\t', '，'], StringSplitOptions.RemoveEmptyEntries))).ToList();
     }
 
     private JsonObject DeleteSkill(string name)

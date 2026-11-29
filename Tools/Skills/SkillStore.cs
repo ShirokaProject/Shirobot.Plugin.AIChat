@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using ShiroBot.AiChatPlugin.Config;
 using ShiroBot.SDK.Abstractions;
 
@@ -6,6 +8,9 @@ namespace ShiroBot.AiChatPlugin.Tools.Skills;
 
 /// <summary>一条技能。Folder 是 skills 目录下的子目录名，和名称不一定相同。</summary>
 internal sealed record SkillDefinition(string Name, string Description, string Instructions, bool Enabled, string Folder, DateTimeOffset Modified);
+
+/// <summary>页面提交的环境变量。Value 为空表示沿用已保存的值。</summary>
+internal sealed record SkillEnvInput(string Name, string? Value, IReadOnlyList<string> Hosts);
 
 /// <summary>
 /// 技能保存在 data/skills/&lt;目录&gt;/SKILL.md，格式和常见的 SKILL.md 一致：YAML frontmatter 写 name、description，正文是操作说明。
@@ -19,10 +24,18 @@ internal sealed class SkillStore
     public const int MaxInstructions = 32000;
     private const string FileName = "SKILL.md";
     private const string MigratedMarker = ".migrated-from-config";
+    /// <summary>环境变量单独存放在技能目录的 env.json，不写进 SKILL.md，导出时也不带。</summary>
+    public const string EnvFileName = "env.json";
+    public const int MaxEnvVars = 20;
+    public const int MaxEnvHosts = 20;
+    public const int MaxEnvValue = 4096;
+    private static readonly System.Text.RegularExpressions.Regex EnvName = new("^[A-Za-z_][A-Za-z0-9_]{0,63}$");
 
     private readonly string _directory;
     private readonly Lock _gate = new();
     private IReadOnlyList<SkillDefinition> _all = [];
+    // 键是技能目录名，改名时目录不变，环境变量跟着走。
+    private IReadOnlyDictionary<string, IReadOnlyList<SkillEnvVar>> _env = new Dictionary<string, IReadOnlyList<SkillEnvVar>>();
 
     public SkillStore(string directory)
     {
@@ -38,11 +51,32 @@ internal sealed class SkillStore
     /// <summary>重新读取目录，手动改过文件后使用。无效或重名的技能跳过并记日志。</summary>
     public void Reload()
     {
-        lock (_gate) _all = Load();
+        lock (_gate) (_all, _env) = Load();
         Changed?.Invoke();
     }
 
-    private List<SkillDefinition> Load()
+    /// <summary>已启用技能的环境变量快照，给 http_fetch 替换占位符用。</summary>
+    public SkillEnv Env
+    {
+        get
+        {
+            var all = _all; var env = _env;
+            var bySkill = all.Where(skill => skill.Enabled && env.ContainsKey(skill.Folder))
+                .ToDictionary(skill => skill.Name, skill => env[skill.Folder], StringComparer.Ordinal);
+            return bySkill.Count == 0 ? SkillEnv.Empty : new SkillEnv(bySkill);
+        }
+    }
+
+    /// <summary>某个技能的环境变量（含真实值，只在服务端使用）。</summary>
+    public IReadOnlyList<SkillEnvVar> GetEnv(string name)
+    {
+        var skill = Get(name) ?? throw new ArgumentException($"找不到技能 {name}，请刷新。");
+        return _env.GetValueOrDefault(skill.Folder) ?? [];
+    }
+
+    public int EnvCount(string folder) => folder.Length == 0 ? 0 : _env.GetValueOrDefault(folder)?.Count ?? 0;
+
+    private (List<SkillDefinition>, Dictionary<string, IReadOnlyList<SkillEnvVar>>) Load()
     {
         var skills = new List<SkillDefinition>();
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -62,7 +96,122 @@ internal sealed class SkillStore
                 BotLog.Warning($"[AiChat] 跳过技能 {Path.GetFileName(folder)}/{FileName}: {ex.Message}");
             }
         }
-        return skills.OrderBy(skill => skill.Name, StringComparer.Ordinal).ToList();
+        var env = new Dictionary<string, IReadOnlyList<SkillEnvVar>>(StringComparer.Ordinal);
+        var envNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var skill in skills.OrderBy(skill => skill.Folder, StringComparer.Ordinal))
+        {
+            var path = Path.Combine(_directory, skill.Folder, EnvFileName);
+            if (!File.Exists(path)) continue;
+            try
+            {
+                var vars = ParseEnv(File.ReadAllText(path, Encoding.UTF8));
+                var duplicate = vars.FirstOrDefault(variable => envNames.Contains(variable.Name));
+                if (duplicate is not null) throw new ArgumentException($"环境变量 {duplicate.Name} 和其他技能重名。");
+                envNames.UnionWith(vars.Select(variable => variable.Name));
+                if (vars.Count > 0) env[skill.Folder] = vars;
+            }
+            catch (Exception ex) when (ex is ArgumentException or JsonException or InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                // 不输出文件内容，避免把密钥带进日志。
+                BotLog.Warning($"[AiChat] 跳过技能 {skill.Folder}/{EnvFileName}: {(ex is JsonException ? "JSON 格式错误" : ex.Message)}");
+            }
+        }
+        return (skills.OrderBy(skill => skill.Name, StringComparer.Ordinal).ToList(), env);
+    }
+
+    /// <summary>整体替换某个技能的环境变量。值留空的沿用原值；变量名在所有技能之间唯一，避免占位符指向不明。</summary>
+    public IReadOnlyList<SkillEnvVar> SaveEnv(string name, IReadOnlyList<SkillEnvInput> inputs)
+    {
+        IReadOnlyList<SkillEnvVar> vars;
+        lock (_gate)
+        {
+            var skill = _all.FirstOrDefault(item => item.Name == name) ?? throw new ArgumentException($"找不到技能 {name}，请刷新。");
+            var existing = (_env.GetValueOrDefault(skill.Folder) ?? []).ToDictionary(variable => variable.Name, StringComparer.Ordinal);
+            if (inputs.Count > MaxEnvVars) throw new ArgumentException($"每个技能最多 {MaxEnvVars} 个环境变量。");
+            var taken = _env.Where(pair => pair.Key != skill.Folder).SelectMany(pair => pair.Value).Select(variable => variable.Name).ToHashSet(StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var list = new List<SkillEnvVar>();
+            foreach (var input in inputs)
+            {
+                var varName = (input.Name ?? "").Trim();
+                var value = string.IsNullOrEmpty(input.Value)
+                    ? existing.GetValueOrDefault(varName)?.Value ?? throw new ArgumentException($"环境变量 {varName} 需要填写值。")
+                    : input.Value;
+                var variable = ValidateEnv(varName, value, input.Hosts);
+                if (!seen.Add(variable.Name)) throw new ArgumentException($"环境变量 {variable.Name} 重复。");
+                if (taken.Contains(variable.Name)) throw new ArgumentException($"环境变量 {variable.Name} 已被其他技能使用，换个名字。");
+                list.Add(variable);
+            }
+            var path = Path.Combine(_directory, skill.Folder, EnvFileName);
+            if (list.Count == 0) { if (File.Exists(path)) File.Delete(path); }
+            else WritePrivate(path, FormatEnv(list));
+            vars = list;
+            var next = new Dictionary<string, IReadOnlyList<SkillEnvVar>>(_env, StringComparer.Ordinal);
+            if (list.Count == 0) next.Remove(skill.Folder); else next[skill.Folder] = list;
+            _env = next;
+        }
+        Changed?.Invoke();
+        return vars;
+    }
+
+    internal static SkillEnvVar ValidateEnv(string name, string value, IEnumerable<string>? hosts)
+    {
+        name = (name ?? "").Trim();
+        value = (value ?? "").Trim();
+        if (!EnvName.IsMatch(name)) throw new ArgumentException($"环境变量名 {name} 无效：只能用字母、数字和下划线，不能以数字开头，最多 64 个字符。");
+        if (value.Length is < 4 or > MaxEnvValue || value.Any(char.IsControl))
+            throw new ArgumentException($"环境变量 {name} 的值需要 4-{MaxEnvValue} 个字符，不能包含换行等控制字符。");
+        var normalized = new List<string>();
+        foreach (var raw in hosts ?? [])
+        {
+            var host = (raw ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+            if (host.Length == 0) continue;
+            var bare = host.StartsWith("*.", StringComparison.Ordinal) ? host[2..] : host;
+            if (bare.Contains('*') || Uri.CheckHostName(bare) is not (UriHostNameType.Dns or UriHostNameType.IPv4) || !bare.Contains('.'))
+                throw new ArgumentException($"环境变量 {name} 的域名 {raw} 无效：只写域名，例如 api.example.com 或 *.example.com，不要带 https:// 和路径。");
+            if (!normalized.Contains(host)) normalized.Add(host);
+        }
+        if (normalized.Count is < 1 or > MaxEnvHosts) throw new ArgumentException($"环境变量 {name} 需要填写 1-{MaxEnvHosts} 个允许的域名。");
+        return new SkillEnvVar(name, value, normalized);
+    }
+
+    internal static List<SkillEnvVar> ParseEnv(string json)
+    {
+        var root = JsonNode.Parse(json) as JsonObject ?? throw new ArgumentException("env.json 需要是对象。");
+        var list = new List<SkillEnvVar>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in root["vars"] as JsonArray ?? [])
+        {
+            var variable = ValidateEnv(item?["name"]?.GetValue<string>() ?? "", item?["value"]?.GetValue<string>() ?? "",
+                (item?["hosts"] as JsonArray ?? []).Select(host => host?.GetValue<string>() ?? ""));
+            if (!seen.Add(variable.Name)) throw new ArgumentException($"环境变量 {variable.Name} 重复。");
+            list.Add(variable);
+        }
+        if (list.Count > MaxEnvVars) throw new ArgumentException($"最多 {MaxEnvVars} 个环境变量。");
+        return list;
+    }
+
+    internal static string FormatEnv(IEnumerable<SkillEnvVar> vars) => new JsonObject
+    {
+        ["vars"] = new JsonArray(vars.Select(variable => (JsonNode)new JsonObject
+        {
+            ["name"] = variable.Name, ["value"] = variable.Value,
+            ["hosts"] = new JsonArray(variable.Hosts.Select(host => (JsonNode)JsonValue.Create(host)!).ToArray())
+        }).ToArray())
+    }.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+
+    /// <summary>先写临时文件并收紧权限（非 Windows 为 600），再替换，避免出现短暂可读的密钥文件。</summary>
+    private static void WritePrivate(string path, string content)
+    {
+        var temp = path + ".tmp";
+        using (var stream = new FileStream(temp, new FileStreamOptions
+               {
+                   Mode = FileMode.Create, Access = FileAccess.Write,
+                   UnixCreateMode = OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite
+               }))
+        using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(content);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.Move(temp, path, overwrite: true);
     }
 
     public SkillDefinition? Get(string name) => _all.FirstOrDefault(skill => skill.Name == name);
@@ -108,6 +257,8 @@ internal sealed class SkillStore
             if (Path.GetDirectoryName(folder) != _directory) throw new InvalidOperationException("技能目录不在 skills 目录下。");
             Directory.Delete(folder, recursive: true);
             _all = _all.Where(item => item != skill).ToList();
+            if (_env.ContainsKey(skill.Folder))
+                _env = _env.Where(pair => pair.Key != skill.Folder).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
         }
         Changed?.Invoke();
     }

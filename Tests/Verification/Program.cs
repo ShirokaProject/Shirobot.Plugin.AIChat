@@ -107,7 +107,7 @@ if (args.Contains("--group-context-offline"))
     return;
 }
 
-if (args.Contains("--skills-concurrency-offline")) { await SkillsConcurrencyChecks.RunAsync(); return; }
+if (args.Contains("--skills-concurrency-offline")) { await SkillsConcurrencyChecks.RunAsync(); await SkillEnvChecks.RunAsync(); return; }
 
 if (args.Contains("--image-api-offline")) { await ImageApiOfflineChecks.RunAsync(); return; }
 

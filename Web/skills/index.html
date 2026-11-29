@@ -57,7 +57,7 @@
   .hint { color: var(--muted); font-size: 12px; }
   .count { color: var(--muted); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
   .count.over { color: var(--danger); }
-  input[type=text], textarea {
+  input[type=text], input[type=password], textarea {
     font: inherit; width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
     background: var(--bg); color: var(--text);
   }
@@ -70,10 +70,17 @@
   .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
   .tag.bad { background: var(--danger-soft); color: var(--danger); }
   .tag.warn { background: var(--warn-soft); color: var(--warn-text); }
+  .env-rows { display: grid; gap: 8px; }
+  .env-row { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(150px, 1.4fr) minmax(150px, 1.4fr) auto; gap: 8px; align-items: center; }
+  .env-head { color: var(--muted); font-size: 12px; }
+  .env-row input { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
   [hidden] { display: none !important; }
   @media (max-width: 560px) {
     .card { grid-template-columns: 1fr; }
     .actions { justify-content: flex-start; }
+    .env-row { grid-template-columns: 1fr; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+    .env-head { display: none; }
   }
 </style>
 </head>
@@ -123,6 +130,12 @@
       <textarea id="f-instructions" class="long" placeholder="具体怎么做：先后步骤、用哪些工具、输出要求。"></textarea>
       <div class="row"><span class="hint">即 SKILL.md 的正文，支持 Markdown。</span><span class="spacer"></span><span class="count" data-for="f-instructions"></span></div>
     </div>
+    <div class="field">
+      <label id="env-label">环境变量（API Key 等密钥）</label>
+      <div class="hint">在操作说明里写 <code>{{env.名称}}</code> 占位符，例如请求头 <code>Authorization: Bearer {{env.API_KEY}}</code>。AI 只看到占位符；真实值只在 http_fetch 发往下面允许的 HTTPS 域名时才填进去，接口返回内容里出现的真实值也会被换回占位符。值不会写进 SKILL.md，导出时也不带。</div>
+      <div class="env-rows" id="env-rows" role="group" aria-labelledby="env-label"></div>
+      <div class="row"><button type="button" id="env-add">添加变量</button><span class="spacer"></span><span class="hint">域名例如 api.example.com，*.example.com 表示所有子域名；多个用逗号分隔。</span></div>
+    </div>
     <div class="row">
       <label class="switch"><input type="checkbox" id="f-enabled" checked> 启用</label>
       <span class="spacer"></span>
@@ -156,6 +169,7 @@
   let skills = [];
   let editing = null;          // 正在编辑的原名称；新建时为 null
   let pending = [];            // 导入预览
+  let envLimits = { vars: 20 };
 
   function el(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -216,7 +230,7 @@
         el('div', {},
           el('div', { class: 'name', text: skill.name }),
           el('div', { class: 'desc', text: skill.description }),
-          el('div', { class: 'meta', text: `目录 ${skill.folder} · 说明 ${skill.instructions_chars} 字${modified ? ' · 修改于 ' + modified : ''}` })),
+          el('div', { class: 'meta', text: `目录 ${skill.folder} · 说明 ${skill.instructions_chars} 字${skill.env_count ? ` · 环境变量 ${skill.env_count} 个` : ''}${modified ? ' · 修改于 ' + modified : ''}` })),
         el('div', { class: 'actions' },
           el('label', { class: 'switch' }, toggle, el('span', { text: '启用' })),
           el('button', { type: 'button', text: '编辑', onclick: (event) => busy(event.currentTarget, () => openEditor(skill.name)) }),
@@ -247,7 +261,11 @@
     $('exporter').hidden = true;
     editing = name;
     let skill = { name: '', description: '', instructions: '', enabled: true };
-    if (name) skill = await call('get', { name });
+    let env = { vars: [] };
+    if (name) [skill, env] = await Promise.all([call('get', { name }), call('env_get', { name })]);
+    envLimits = env.limits || envLimits;
+    $('env-rows').replaceChildren();
+    for (const variable of env.vars) addEnvRow(variable);
     $('editor-title').textContent = name ? `编辑：${name}` : '新建技能';
     $('f-name').value = skill.name;
     $('f-description').value = skill.description;
@@ -259,14 +277,50 @@
     $('f-name').focus();
   }
 
+  // 已保存的变量值留空表示不改；页面从来拿不到真实值，只有打码后的末尾几位。
+  function addEnvRow(variable = null) {
+    const rows = $('env-rows');
+    if (rows.querySelectorAll('.env-row:not(.env-head)').length >= envLimits.vars) { show(`每个技能最多 ${envLimits.vars} 个环境变量`, 'error'); return; }
+    if (!rows.querySelector('.env-head')) rows.append(el('div', { class: 'env-row env-head' },
+      el('span', { text: '名称' }), el('span', { text: '允许的域名' }), el('span', { text: '值' }), el('span')));
+    const name = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'API_KEY', 'aria-label': '变量名称' });
+    const hosts = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'api.example.com', 'aria-label': '允许的域名' });
+    const value = el('input', { type: 'password', autocomplete: 'new-password', spellcheck: 'false', 'aria-label': '变量值' });
+    const row = el('div', { class: 'env-row' }, name, hosts, value,
+      el('button', { type: 'button', class: 'danger', text: '移除', onclick: () => { row.remove(); if (!rows.querySelector('.env-row:not(.env-head)')) rows.replaceChildren(); } }));
+    if (variable) {
+      name.value = variable.name;
+      hosts.value = variable.hosts.join(', ');
+      value.placeholder = `已保存 ${variable.masked}，留空不改`;
+      row.dataset.saved = variable.name;
+    } else value.placeholder = '粘贴密钥';
+    rows.append(row);
+    if (!variable) name.focus();
+  }
+
+  function envInputs() {
+    return [...$('env-rows').querySelectorAll('.env-row:not(.env-head)')].map((row) => {
+      const [name, hosts, value] = row.querySelectorAll('input');
+      // 改了名字的旧变量必须重新填值，避免把旧值悄悄挪到新名字上。
+      const keep = row.dataset.saved && row.dataset.saved === name.value.trim();
+      return { name: name.value.trim(), hosts: hosts.value, value: value.value || (keep ? null : '') };
+    });
+  }
+
   function closeEditor() { $('editor').hidden = true; editing = null; }
   function closePanels() { closeEditor(); $('importer').hidden = true; $('exporter').hidden = true; }
 
   async function save() {
+    const vars = envInputs();
     const saved = await call('save', {
       name: $('f-name').value, description: $('f-description').value, instructions: $('f-instructions').value,
       enabled: $('f-enabled').checked, original_name: editing || ''
     });
+    // 技能已保存；环境变量出错时停在编辑器里，改完再点保存即可。
+    editing = saved.name;
+    $('editor-title').textContent = `编辑：${saved.name}`;
+    await call('env_save', { name: saved.name, vars });
+    for (const input of $('env-rows').querySelectorAll('input[type=password]')) input.value = '';
     closeEditor();
     show(`已保存 ${saved.name}，下一次对话生效`);
     await refresh();
@@ -349,6 +403,7 @@
   $('export-download').addEventListener('click', download);
   $('export-copy').addEventListener('click', copy);
   $('cancel').addEventListener('click', closeEditor);
+  $('env-add').addEventListener('click', () => addEnvRow());
   $('save').addEventListener('click', (event) => busy(event.currentTarget, save));
   $('import').addEventListener('click', () => $('files').click());
   $('files').addEventListener('change', (event) => {
