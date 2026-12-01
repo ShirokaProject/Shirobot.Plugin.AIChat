@@ -137,12 +137,14 @@ internal static class McpChecks
             var mcpTools = typeof(AiChatPlugin).GetMethod("McpTools", BindingFlags.NonPublic | BindingFlags.Instance)!;
             var refusal = typeof(AiChatPlugin).GetMethod("McpRefusal", BindingFlags.NonPublic | BindingFlags.Instance)!;
             var message = new MessageEvent { Platform = "qq", InstanceId = "i", SelfId = "bot", MessageId = "m", Channel = Channel.Group("g"), Sender = new User("u"), Segments = [] };
-            int Count() => ((List<IChatTool>)mcpTools.Invoke(plugin, [])!).Count;
+            // McpTools 返回 (工具列表, 本次请求的独占租约)。
+            List<IChatTool> Listed() => (((List<IChatTool> Tools, McpRequestLease? Lease))mcpTools.Invoke(plugin, ["g|u", null])!).Tools;
+            int Count() => Listed().Count;
             bool Allowed(ProactiveRequest? proactive = null) => refusal.Invoke(plugin, [message, proactive]) is null;
             // 工具列表不随发言人变化（前缀缓存），是否允许调用在调用时判断。
             Check(Count() == 3, "Enabled MCP tools must be listed for every speaker so the prompt prefix stays stable.");
             Check(!Allowed(), "MCP tools must refuse ordinary users by default.");
-            var refused = RefusedChatTool.Wrap(((List<IChatTool>)mcpTools.Invoke(plugin, [])!)[0], (string?)refusal.Invoke(plugin, [message, null]))!;
+            var refused = RefusedChatTool.Wrap(Listed()[0], (string?)refusal.Invoke(plugin, [message, null]))!;
             Check((await refused.ExecuteAsync("{}")).Contains("管理员"), "A refused MCP call must explain why without running the tool.");
             admin = true;
             Check(Allowed(), "Admins must be allowed to call MCP tools.");

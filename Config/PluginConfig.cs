@@ -269,9 +269,9 @@ public sealed class ToolUseSection
 {
     [ConfigField("关闭后不向模型发送任何工具定义及工具提示词。", Label = "启用工具调用")]
     public bool Enabled { get; set; } = true;
-    /// <summary>每次请求最多允许的工具调用轮数（1-8），之后要求模型给出最终回答。</summary>
-    [ConfigField("所有工具共用的调用轮数。先读首页再读详情页需要多轮；同一轮可调用多个工具；所有工具统一受此轮数限制，达到后要求模型输出最终回答。", Label = "工具调用轮数上限", Min = 1, Max = 8)]
-    public int MaxRounds { get; set; } = 3;
+    /// <summary>每次请求最多允许的工具调用轮数（1-30），之后要求模型给出最终回答。</summary>
+    [ConfigField("所有工具共用的调用轮数。先读首页再读详情页需要多轮；同一轮可调用多个工具；所有工具统一受此轮数限制，达到后要求模型输出最终回答。每多一轮都会把本轮已有的上下文和工具结果再发送一次。", Label = "工具调用轮数上限", Min = 1, Max = 30)]
+    public int MaxRounds { get; set; } = 8;
     [ConfigField("同一轮可安全并发的工具调用上限；搜索、网页读取、技能加载可以重叠，修改状态的工具按顺序执行。设为 1 时串行。", Label = "工具并发数", Min = 1, Max = 16)]
     public int MaxParallelCalls { get; set; } = 4;
     [ConfigField("OpenAI 兼容生图接口，支持 AI 工具和 #imagegen。", Label = "图片生成")]
@@ -291,6 +291,24 @@ public sealed class ToolUseSection
     public PluginToolSection PluginTools { get; set; } = new();
     [ConfigField("⚠️ 让模型调用本机或远程的 MCP 服务，有安全风险，默认关闭。", Label = "MCP 工具")]
     public McpSection Mcp { get; set; } = new();
+    [ConfigField("浏览器操作、连续读网页这类多步任务中，清理过时的工具结果、过长时压缩进度，并允许长任务使用更多轮数。", Label = "长任务上下文")]
+    public ToolContextSection Context { get; set; } = new();
+}
+
+public sealed class ToolContextSection
+{
+    [ConfigField("关闭后工具结果一直完整保留在本轮请求里，直到轮数用完。", Label = "启用上下文管理")]
+    public bool Enabled { get; set; } = true;
+    [ConfigField("本轮还没清理的工具结果累计超过这么多字时，清除较早的大结果（浏览器快照、网页正文等），只保留最近几个。", Label = "清理阈值（字）", Min = 1000)]
+    public int ClearAfterChars { get; set; } = 60_000;
+    [ConfigField("清理时保留最近这么多个工具结果不动。", Label = "保留最近结果数", Min = 1, Max = 20)]
+    public int KeepRecentResults { get; set; } = 3;
+    [ConfigField("一次能清掉的量少于这么多字时先不清：每次清理都会让此后的前缀缓存失效一次，量太少不划算。", Label = "每次至少清理（字）", Min = 0)]
+    public int ClearAtLeastChars { get; set; } = 20_000;
+    [ConfigField("清理后本轮工具记录仍超过这么多字时，让模型把已完成的步骤总结成一段再继续；0 表示不压缩。", Label = "压缩阈值（字）", Min = 0)]
+    public int CompactAfterChars { get; set; } = 150_000;
+    [ConfigField("模型用 send_message 告知用户这是耗时任务后，本轮工具调用轮数上限提高到这个值；普通对话仍按“工具调用轮数上限”。", Label = "长任务轮数上限", Min = 1, Max = 100)]
+    public int LongTaskMaxRounds { get; set; } = 60;
 }
 
 public sealed class PluginApiSection
@@ -351,6 +369,8 @@ public sealed class McpServerEntry
     public string[] Headers { get; set; } = [];
     [ConfigField("只向模型提供这些工具（MCP 原始工具名）；留空提供全部。建议只放只读工具。", Label = "允许的工具")]
     public string[] AllowedTools { get; set; } = [];
+    [ConfigField("独占使用：一个请求第一次调用这个服务的工具后，独占它直到请求结束，其他请求排队，适合浏览器这类有状态的服务；换了人或会话时先关掉多余标签页、回到空白页。auto 表示服务提供 browser_ 开头的工具时开启。", Label = "独占使用", Options = ["auto", "on", "off"])]
+    public string Exclusive { get; set; } = "auto";
 }
 
 public sealed class TavilySection

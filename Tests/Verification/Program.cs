@@ -386,7 +386,124 @@ Console.WriteLine("PASS: shared tool round limit, repeated calls, unknown tools,
             "The executed tool call must be summarized as a program record.");
         Check(ToolCallRecord.Describe([new OpenAiMessage { Role = "assistant", Content = "hi" }]) == "",
             "Turns without tool calls must not get a record.");
+
+        // 只读工具的结果在历史里多保留一些，追问时模型还能看到读到的内容；总量受预算限制。
+        var page = new string('页', 1000);
+        List<OpenAiMessage> readTranscript = [new OpenAiMessage { Role = "assistant", Content = "", ToolCalls =
+            Enumerable.Range(0, 6).Select(i => new OpenAiToolCall { Id = $"r{i}", Type = "function",
+                Function = new OpenAiToolCallFunction { Name = i < 5 ? "http_fetch" : "imagegen", Arguments = $$"""{"url":"https://e.com/{{i}}"}""" } }).ToList() }];
+        readTranscript.AddRange(Enumerable.Range(0, 6).Select(i => new OpenAiMessage { Role = "tool", ToolCallId = $"r{i}", Content = page }));
+        var readRecord = ToolCallRecord.Describe(readTranscript, new HashSet<string> { "http_fetch" });
+        // 记录前缀本身也含“；”，只看工具结果部分。
+        var kept = readRecord[ToolCallRecord.Prefix.Length..].Split('；').Select(part => part.Count(c => c == '页')).ToList();
+        Check(kept.Count == 6 && kept.Take(4).All(n => n == ToolCallRecord.ReadOnlyResultChars)
+              && kept[4] == 80 && kept[5] == 80,
+            $"Read-only results must keep {ToolCallRecord.ReadOnlyResultChars} chars within the budget; other tools stay clipped. Got {string.Join(",", kept)}.");
+        Check(ToolCallRecord.Describe(readTranscript)[ToolCallRecord.Prefix.Length..].Split('；').All(part => part.Count(c => c == '页') == 80),
+            "Without read-only names every result keeps the short clip.");
     }
+
+    // 长任务上下文：批量清理较早的大工具结果、长任务放宽轮数、过长时压缩进度。
+    {
+        static OpenAiMessage ToolResult(string id, int chars) => new() { Role = "tool", ToolCallId = id, Content = $"快照{id} " + new string('页', chars) };
+        static OpenAiMessage Call(string id) => new() { Role = "assistant", Content = "", ToolCalls = [new OpenAiToolCall { Id = id, Function = new OpenAiToolCallFunction { Name = "browser_snapshot", Arguments = "{}" } }] };
+        var contextOptions = new ToolContextOptions(ClearAfterChars: 60_000, KeepRecentResults: 3, ClearAtLeastChars: 20_000, CompactAfterChars: 0);
+        var loop = new List<OpenAiMessage> { new() { Role = "system", Content = "人设" }, new() { Role = "user", Content = "去网站上操作" } };
+        for (var i = 0; i < 5; i++) { loop.Add(Call($"c{i}")); loop.Add(ToolResult($"c{i}", 10_000)); }
+        var untouched = loop.Select(m => (string)m.Content).ToList();
+        Check(ToolContextManager.ClearOldResults(loop, 2, contextOptions) == 0 && loop.Select(m => (string)m.Content).SequenceEqual(untouched),
+            "Below the threshold nothing may be cleared.");
+        loop.Add(Call("c5")); loop.Add(ToolResult("c5", 10_000));
+        var saved = ToolContextManager.ClearOldResults(loop, 2, contextOptions);
+        var results = loop.Where(m => m.Role == "tool").Select(m => (string)m.Content).ToList();
+        Check(saved >= 20_000 && results.Take(3).All(r => r.StartsWith(ToolContextManager.ClearedPrefix) && r.Contains("browser_snapshot") && r.Contains("快照c"))
+              && results.Skip(3).All(r => r.Length > 10_000) && (string)loop[1].Content == "去网站上操作",
+            "At the threshold older large results are cleared in one batch; the latest ones, the prefix and the user message stay.");
+        loop.Add(Call("c6")); loop.Add(ToolResult("c6", 10_000));
+        Check(ToolContextManager.ClearOldResults(loop, 2, contextOptions) == 0, "Right after a batch the next result must not trigger another clear.");
+        var smallGain = new List<OpenAiMessage> { new() { Role = "user", Content = "x" } };
+        for (var i = 0; i < 4; i++) { smallGain.Add(Call($"s{i}")); smallGain.Add(ToolResult($"s{i}", i == 0 ? 1_500 : 30_000)); }
+        Check(ToolContextManager.ClearOldResults(smallGain, 1, contextOptions) == 0, "Clearing that saves less than the minimum must be skipped.");
+
+        // 模拟 10 步浏览器任务：前缀只在批量清理时改写，其余轮次逐字节延续；最大请求有上限。
+        var steps = 0;
+        var browserHandler = new StubHandler(request =>
+        {
+            if (!request.TryGetProperty("messages", out var messages)) return Completion("init");
+            var toolCount = messages.EnumerateArray().Count(m => m.GetProperty("role").GetString() == "tool");
+            if (toolCount >= 10) return Completion("操作完成");
+            return $$$"""{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"b{{{toolCount}}}","type":"function","function":{"name":"browser","arguments":"{}"}}]}}]}""";
+        });
+        var browser = new BigTool("browser", 15_000, () => Interlocked.Increment(ref steps));
+        using (var browserClient = Client(browserHandler))
+        using (var browserRegistry = new ChatToolRegistry { ContextOptions = contextOptions })
+        {
+            browserRegistry.Register(browser);
+            var transcript = new List<OpenAiMessage> { new() { Role = "system", Content = "人设" }, new() { Role = "user", Content = "去网站上操作" } };
+            var answer = await browserRegistry.ChatAsync(browserClient, primary, transcript, 20);
+            var requests = browserHandler.Requests.Where(r => r.TryGetProperty("messages", out _)).ToList();
+            List<string> Messages(JsonElement r) => r.GetProperty("messages").EnumerateArray().Select(m => m.GetRawText()).ToList();
+            var rewrites = 0;
+            for (var i = 1; i < requests.Count; i++)
+            {
+                var previous = Messages(requests[i - 1]);
+                if (!Messages(requests[i]).Take(previous.Count).SequenceEqual(previous)) rewrites++;
+            }
+            var largest = requests.Max(r => r.GetRawText().Length);
+            Check(answer == "操作完成" && steps == 10, $"The browser task must finish all steps. Got '{answer}', steps={steps}.");
+            Console.WriteLine($"  browser sim (10 steps × 15k chars): requests={requests.Count}, prefix rewrites={rewrites}, largest={largest / 1000}k bytes, total sent={requests.Sum(r => (long)r.GetRawText().Length) / 1000}k bytes");
+            Check(rewrites is >= 1 and <= 3, $"The prefix may only be rewritten at batch clears, got {rewrites} rewrites in {requests.Count} requests.");
+            Check(largest < 6 * 15_000 * 7, $"Requests must stay bounded by clearing; largest was {largest} bytes.");
+        }
+
+        // 发过进度消息后放宽轮数：普通上限 3 轮，长任务上限 12 轮，模型做 6 步也能做完。
+        StubHandler LongHandler() => new(request =>
+        {
+            if (!request.TryGetProperty("messages", out var messages)) return Completion("init");
+            var toolCount = messages.EnumerateArray().Count(m => m.GetProperty("role").GetString() == "tool");
+            if (request.TryGetProperty("tool_choice", out var choice) && choice.GetString() == "none") return Completion("被迫收尾");
+            if (toolCount == 0 && Text(request).Contains("send_message"))
+                return """{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"p","type":"function","function":{"name":"send_message","arguments":"{\"text\":\"在弄了\"}"}}]}}]}""";
+            if (toolCount >= 6) return Completion("六步都做完了");
+            return $$$"""{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"w{{{toolCount}}}","type":"function","function":{"name":"work","arguments":"{}"}}]}}]}""";
+        });
+        static string Text(JsonElement element) => JsonSerializer.Serialize(element, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        var progress = new List<string>();
+        foreach (var withProgress in new[] { true, false })
+        {
+            var handler2 = LongHandler();
+            using var client2 = Client(handler2);
+            using var registry2 = new ChatToolRegistry { ContextOptions = new ToolContextOptions(LongTaskMaxRounds: 12) };
+            registry2.Register(new BigTool("work", 10, () => 0));
+            if (withProgress) registry2.Register(new SendMessageTool((text, _) => { progress.Add(text); return Task.CompletedTask; }));
+            var answer2 = await registry2.ChatAsync(client2, primary, [new OpenAiMessage { Role = "user", Content = "做个长任务" }], 3);
+            Check(withProgress ? answer2 == "六步都做完了" && progress.SequenceEqual(["在弄了"]) : answer2 == "被迫收尾",
+                $"Long-task rounds apply only after a progress message (progress={withProgress}, got '{answer2}').");
+        }
+
+        // 清理后仍然太长：压缩成进度摘要，后续请求不再带旧的工具结果。
+        var compactHandler = new StubHandler(request =>
+        {
+            if (!request.TryGetProperty("messages", out var messages)) return Completion("init");
+            if (Text(request).Contains("整理进度")) return Completion("进度摘要：已登录，停在设置页");
+            var toolCount = messages.EnumerateArray().Count(m => m.GetProperty("role").GetString() == "tool");
+            if (Text(request).Contains("进度摘要：已登录") && toolCount >= 1) return Completion("全部完成");
+            return $$$"""{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"k{{{toolCount}}}","type":"function","function":{"name":"browser","arguments":"{}"}}]}}]}""";
+        });
+        using (var compactClient = Client(compactHandler))
+        using (var compactRegistry = new ChatToolRegistry { ContextOptions = new ToolContextOptions(ClearAfterChars: 1_000_000, CompactAfterChars: 40_000) })
+        {
+            compactRegistry.Register(new BigTool("browser", 15_000, () => 0));
+            var compacted = new List<OpenAiMessage> { new() { Role = "system", Content = "人设" }, new() { Role = "user", Content = "去网站上操作" } };
+            var answer3 = await compactRegistry.ChatAsync(compactClient, primary, compacted, 20);
+            var afterCompaction = compactHandler.Requests.Where(r => r.TryGetProperty("messages", out _) && Text(r).Contains("进度摘要：已登录")).ToList();
+            Check(answer3 == "全部完成" && afterCompaction.Count >= 1 && Text(afterCompaction[0]).Contains(ToolContextManager.CompactedPrefix)
+                  && afterCompaction[0].GetProperty("messages")[1].GetProperty("content").GetString() == "去网站上操作"
+                  && afterCompaction[0].GetRawText().Length < 40_000,
+                "Over the compaction threshold the steps are summarized; the user message stays and old results are dropped.");
+        }
+    }
+    Console.WriteLine("PASS: long-task context: batched clearing, stable prefix between clears, progress-gated rounds, compaction");
 
     // 纠正最多一次：模型坚持只说不做时，接受第二次回复，不无限重试。
     var stubborn = new StubHandler(_ => Completion("已经提交生图排队啦"));
@@ -1104,6 +1221,8 @@ await DisabledToolCommandChecks.RunAsync();
     Console.WriteLine("PASS: tool-loaded images join the current user message");
 }
 await CacheStabilityChecks.RunAsync();
+await ConcurrentTurnChecks.RunAsync();
+await McpLeaseChecks.RunAsync();
 await NudgeReplyChecks.RunAsync();
 await RichReplyChecks.RunAsync();
 await ReplyModeChecks.RunAsync();
@@ -1247,4 +1366,16 @@ public class TestProxy : DispatchProxy
 {
     public Func<MethodInfo, object?[]?, object?> Call { get; set; } = null!;
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => Call(targetMethod!, args);
+}
+sealed class BigTool(string name, int chars, Func<int> onCall) : IChatTool
+{
+    public OpenAiTool Definition => new() { Function = new() { Name = name, Description = name, Parameters = new { type = "object" } } };
+    public string SystemPrompt => name;
+    public int MaxCallsPerTurn => int.MaxValue;
+    public Task<string> ExecuteAsync(string arguments, CancellationToken ct = default)
+    {
+        var step = onCall();
+        return Task.FromResult($"{name} 第{step}步 " + new string('页', chars));
+    }
+    public void Dispose() { }
 }

@@ -64,6 +64,9 @@ internal static class PublicHttpPolicy
     {
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
         var bytes = ip.GetAddressBytes();
+        // Clash/mihomo 开启 IPv6 时同时返回 2001:2::/48（RFC 5180 基准测试段，相当于 198.18.0.0/15 的 IPv6 版）。
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            return bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0 && bytes[3] == 0x02 && bytes[4] == 0 && bytes[5] == 0;
         return ip.AddressFamily == AddressFamily.InterNetwork && bytes[0] == 198 && bytes[1] is 18 or 19;
     }
 

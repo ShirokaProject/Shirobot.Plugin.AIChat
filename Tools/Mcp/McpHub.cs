@@ -133,6 +133,10 @@ internal sealed class McpHub : IAsyncDisposable
     {
         public readonly McpServerEntry Entry = entry;
         public readonly SemaphoreSlim Gate = new(1, 1);
+        /// <summary>独占服务的使用权：一个请求从第一次调用到结束一直持有。</summary>
+        public readonly SemaphoreSlim Lease = new(1, 1);
+        /// <summary>上一个持有独占权的请求来自谁（会话 + 用户），换人时清场。</summary>
+        public string? LastOwner;
         public McpServerConnection? Connection;
         public volatile IReadOnlyList<McpToolInfo> LastKnownTools = [];
         public string Status = "连接中";
@@ -219,6 +223,84 @@ internal sealed class McpHub : IAsyncDisposable
         return await connection.CallToolAsync(toolName, arguments, Timeout, Math.Clamp(_config.MaxResultChars, 500, 100_000), ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 这个服务是否需要独占：配置 on/off 直接决定；auto 时提供 browser_ 开头工具的服务（浏览器有标签页、
+    /// 当前页面等状态，两个任务交替操作会互相干扰）需要独占。
+    /// </summary>
+    public bool IsExclusive(string serverName)
+    {
+        var server = _servers.FirstOrDefault(s => s.Entry.Name == serverName);
+        if (server is null) return false;
+        return server.Entry.Exclusive?.Trim().ToLowerInvariant() switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => server.LastKnownTools.Any(tool => tool.Name.StartsWith("browser_", StringComparison.Ordinal))
+        };
+    }
+
+    /// <summary>独占服务当前是否被某个请求占用。</summary>
+    public bool IsLeased(string serverName) =>
+        _servers.FirstOrDefault(s => s.Entry.Name == serverName) is { } server && server.Lease.CurrentCount == 0;
+
+    /// <summary>
+    /// 取得独占权；超时返回 null。拿到后如果上一个使用者是别人，先清场：关掉多余标签页、回到空白页
+    /// （cookie 和登录状态保留）。同一个人在同一会话里接着用时保留页面，方便继续上一步。
+    /// </summary>
+    public async Task<IDisposable?> AcquireLeaseAsync(string serverName, string owner, TimeSpan wait, CancellationToken ct)
+    {
+        var server = _servers.FirstOrDefault(s => s.Entry.Name == serverName) ?? throw new McpException($"MCP 服务 {serverName} 不存在。");
+        if (!await server.Lease.WaitAsync(wait, ct).ConfigureAwait(false)) return null;
+        var lease = new LeaseHandle(server.Lease);
+        try
+        {
+            if (server.LastOwner is not null && server.LastOwner != owner) await ResetBrowserAsync(server, ct).ConfigureAwait(false);
+            server.LastOwner = owner;
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    private async Task ResetBrowserAsync(ServerState server, CancellationToken ct)
+    {
+        var tools = server.LastKnownTools.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
+        try
+        {
+            if (tools.Contains("browser_tabs"))
+            {
+                var list = await CallAsync(server.Entry.Name, "browser_tabs", new JsonObject { ["action"] = "list" }, ct).ConfigureAwait(false);
+                var indices = Regex.Matches(list, @"^\s*-\s*(\d+)\s*:", RegexOptions.Multiline)
+                    .Select(match => int.Parse(match.Groups[1].Value)).Where(index => index > 0).OrderDescending().ToList();
+                foreach (var index in indices)
+                    await CallAsync(server.Entry.Name, "browser_tabs", new JsonObject { ["action"] = "close", ["index"] = index }, ct).ConfigureAwait(false);
+            }
+            if (tools.Contains("browser_navigate"))
+                await CallAsync(server.Entry.Name, "browser_navigate", new JsonObject { ["url"] = "about:blank" }, ct).ConfigureAwait(false);
+            BotLog.Info($"[AiChat] MCP 服务 {server.Entry.Name} 换了使用者，已关闭多余标签页并回到空白页。");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // 清场失败不影响使用，模型会从当前页面开始。
+            BotLog.Warning($"[AiChat] MCP 服务 {server.Entry.Name} 清场失败: {ex.Message}");
+        }
+    }
+
+    private sealed class LeaseHandle(SemaphoreSlim gate) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            // 配置变化时旧 hub 会被释放，仍在进行的请求结束时不再归还。
+            try { gate.Release(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
     public string Describe() =>
         _servers.Count == 0 ? "没有启用的 MCP 服务。" :
         string.Join("\n", _servers.Select(s => $"- {s.Entry.Name}（{(string.IsNullOrWhiteSpace(s.Entry.Url) ? "stdio" : "http")}）：{s.Status}" +
@@ -247,6 +329,7 @@ internal sealed class McpHub : IAsyncDisposable
             }
             finally { server.Gate.Release(); }
             server.Gate.Dispose();
+            server.Lease.Dispose();
         }
         _stop.Dispose();
     }

@@ -21,7 +21,7 @@ internal static class FetchTimerChecks
     }
     public static async Task RunAsync()
     {
-        Check(new PluginConfig().ToolUse.HttpFetch.Enabled && new PluginConfig().ToolUse.TimerTool.Enabled && new PluginConfig().ToolUse.MaxRounds == 3, "All tools must default on with three rounds.");
+        Check(new PluginConfig().ToolUse.HttpFetch.Enabled && new PluginConfig().ToolUse.TimerTool.Enabled && new PluginConfig().ToolUse.MaxRounds == 8, "All tools must default on with eight rounds.");
         foreach (var blocked in new[] { "127.0.0.1", "10.2.3.4", "172.16.1.1", "192.168.1.1", "169.254.169.254", "100.100.100.200", "0.0.0.0", "224.1.2.3", "168.63.129.16", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "2002:7f00:1::", "2001:db8::1" })
             Check(!PublicHttpPolicy.IsPublicAddress(IPAddress.Parse(blocked)), "Blocked address: " + blocked);
         foreach (var allowed in new[] { "8.8.8.8", "1.1.1.1", "2606:4700:4700::1111" })
@@ -36,11 +36,20 @@ internal static class FetchTimerChecks
             (_, _) => Task.FromResult(new[] { IPAddress.Parse("198.18.0.74") }),
             (_, _) => { fallbackCalls++; return Task.FromResult(new[] { IPAddress.Parse("1.1.1.1") }); });
         Check(fallbackCalls == 1 && resolved.Single().Equals(IPAddress.Parse("1.1.1.1")), "Fake-IP must be replaced by checked public DNS address, never directly allowed.");
+        // Clash 开启 IPv6 时同时给出 198.18.x.x 和 2001:2::x，两者都是 Fake-IP。
+        resolved = await PublicHttpPolicy.ResolvePublicAsync("example.com", default,
+            (_, _) => Task.FromResult(new[] { IPAddress.Parse("198.18.0.75"), IPAddress.Parse("2001:2::39") }),
+            (_, _) => { fallbackCalls++; return Task.FromResult(new[] { IPAddress.Parse("1.1.1.1") }); });
+        Check(fallbackCalls == 2 && resolved.Single().Equals(IPAddress.Parse("1.1.1.1")), "IPv4 plus IPv6 (2001:2::/48) Fake-IP answers must use public DNS too.");
+        await Reject(async () => await PublicHttpPolicy.ResolvePublicAsync("example.com", default,
+            (_, _) => Task.FromResult(new[] { IPAddress.Parse("198.18.0.75"), IPAddress.Parse("2001:3::1") }),
+            (_, _) => { fallbackCalls++; return Task.FromResult(new[] { IPAddress.Parse("1.1.1.1") }); }));
+        Check(fallbackCalls == 2, "Only the 2001:2::/48 benchmark range counts as IPv6 Fake-IP.");
         await Reject(async () => await PublicHttpPolicy.ResolvePublicAsync("example.com", default,
             (_, _) => Task.FromResult(new[] { IPAddress.Parse("198.18.0.74") }), (_, _) => Task.FromResult(new[] { IPAddress.Loopback })));
         await Reject(async () => await PublicHttpPolicy.ResolvePublicAsync("example.com", default,
             (_, _) => Task.FromResult(new[] { IPAddress.Loopback }), (_, _) => { fallbackCalls++; return Task.FromResult(new[] { IPAddress.Parse("1.1.1.1") }); }));
-        Check(fallbackCalls == 1, "Real private DNS must not trigger Fake-IP fallback.");
+        Check(fallbackCalls == 2, "Real private DNS must not trigger Fake-IP fallback.");
         using (var handler = PublicHttpPolicy.CreateHandler()) Check(!handler.UseProxy && !handler.UseCookies && !handler.AllowAutoRedirect && handler.ConnectCallback is not null,
             "Secure fetch must use checked socket connections, explicit redirects, no proxy and no cookies.");
         var http = new PageHandler(_ => new(HttpStatusCode.OK) { Content = new StringContent("<html><style>secret</style><script>executeCommand()</script><h1>标题</h1><p>A &amp; B</p></html>", Encoding.UTF8, "text/html") });

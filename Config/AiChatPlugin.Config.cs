@@ -182,6 +182,19 @@ public sealed partial class AiChatPlugin
         # 一次性提醒停机/暂停超过这么久（分钟）才轮到推送时不再补发，标记为已错过
         missed_grace_minutes = 60
 
+        [tool_use.context]
+        # 浏览器操作、连续读网页这类多步任务的上下文管理（一轮请求内部）
+        enabled = true
+        # 本轮未清理的工具结果累计超过这么多字时，清除较早的大结果，只保留最近几个
+        clear_after_chars = 60000
+        keep_recent_results = 3
+        # 一次能清掉的量少于这么多字时先不清（每次清理都会让此后的前缀缓存失效一次）
+        clear_at_least_chars = 20000
+        # 清理后仍超过这么多字时，把已完成步骤总结成一段再继续；0 表示不压缩
+        compact_after_chars = 150000
+        # 模型用 send_message 告知用户是耗时任务后，本轮轮数上限提高到这个值
+        long_task_max_rounds = 60
+
         [tool_use.mcp]
         # ⚠️ 风险提示：MCP 工具运行在机器人所在电脑或远程服务上，可能读写文件、执行命令、访问网络或账号；
         # 群成员可能通过聊天诱导模型调用（提示词注入）。只接入完全信任的服务，尽量只开放只读工具。默认关闭。
@@ -201,6 +214,7 @@ public sealed partial class AiChatPlugin
         # env = []                     # 每项 "KEY=VALUE"
         # working_directory = ""       # 进程工作目录；留空使用宿主的工作目录
         # allowed_tools = ["read_text_file", "list_directory"]   # 留空提供全部，建议只放只读工具
+        # exclusive = "auto"   # 浏览器这类有状态服务一次只给一个请求用：auto（有 browser_ 工具时开启）/ on / off
         #
         # Streamable HTTP：
         # [[tool_use.mcp.servers]]

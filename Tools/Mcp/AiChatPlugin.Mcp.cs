@@ -41,12 +41,15 @@ public sealed partial class AiChatPlugin
     /// <summary>
     /// 启用的 MCP 工具。列表不随发言人变化，前缀缓存才能命中；本次是否允许调用由 <see cref="McpRefusal"/> 决定。
     /// </summary>
-    private List<IChatTool> McpTools()
+    /// <param name="owner">本次请求来自谁（会话 + 用户）；独占服务换了使用者时会先清场。</param>
+    /// <param name="notifyWaiting">独占服务被别的请求占用时，给用户发一条排队提示。</param>
+    private (List<IChatTool> Tools, McpRequestLease? Lease) McpTools(string owner, Func<string, Task>? notifyWaiting = null)
     {
         var config = _config.ToolUse.Mcp;
-        if (_mcp is not { } hub || !_config.ToolUse.Enabled || !config.Enabled) return [];
+        if (_mcp is not { } hub || !_config.ToolUse.Enabled || !config.Enabled) return ([], null);
         var maxCalls = int.MaxValue;
-        return hub.Tools.Select(t => (IChatTool)new McpChatTool(hub, t.ToolName, t.Server, t.Tool, maxCalls)).ToList();
+        var lease = new McpRequestLease(hub, owner, notifyWaiting);
+        return (hub.Tools.Select(t => (IChatTool)new McpChatTool(hub, t.ToolName, t.Server, t.Tool, maxCalls, lease)).ToList(), lease);
     }
 
     /// <summary>本次请求不能调用 MCP 工具的原因：主动插话从不允许；没有开启 allow_everyone 时只有管理员可以调用。</summary>

@@ -62,8 +62,15 @@ internal static partial class ToolCallRecord
     }
 
     /// <summary>从工具循环追加的消息里整理出本轮执行过的工具；没有调用工具时返回空字符串。</summary>
-    internal static string Describe(IReadOnlyList<OpenAiMessage> transcript)
+    /// <summary>只读工具（搜索、网页、技能）单条结果在历史里保留的字数；后续对话追问时模型还能看到读到的内容。</summary>
+    internal const int ReadOnlyResultChars = 600;
+    /// <summary>一条记录里只读结果的总字数上限，超出后其余结果按普通工具截短，避免历史无限膨胀。</summary>
+    internal const int ReadOnlyBudgetChars = 2400;
+    private const int ResultChars = 80;
+
+    internal static string Describe(IReadOnlyList<OpenAiMessage> transcript, IReadOnlySet<string>? readOnlyTools = null)
     {
+        var budget = ReadOnlyBudgetChars;
         var results = transcript.Where(m => m.Role == "tool" && m.ToolCallId is not null)
             .GroupBy(m => m.ToolCallId!).ToDictionary(g => g.Key, g => g.Last().Content as string ?? "");
         var lines = new List<string>();
@@ -72,7 +79,13 @@ internal static partial class ToolCallRecord
             var name = call.Function?.Name ?? "";
             if (name.Length == 0) continue;
             var result = call.Id is not null && results.TryGetValue(call.Id, out var text) ? text : "";
-            lines.Add($"{name}（{Summarize(name, call.Function?.Arguments)}）→ {Clip(result, 80)}");
+            var keep = ResultChars;
+            if (readOnlyTools?.Contains(name) == true && budget > ResultChars)
+            {
+                keep = Math.Min(ReadOnlyResultChars, budget);
+                budget -= Math.Min(keep, result.Length);
+            }
+            lines.Add($"{name}（{Summarize(name, call.Function?.Arguments)}）→ {Clip(result, keep)}");
         }
         return lines.Count == 0 ? "" : Prefix + string.Join("；", lines) + "]";
     }

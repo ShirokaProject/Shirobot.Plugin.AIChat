@@ -12,6 +12,28 @@ namespace ShiroBot.AiChatPlugin;
 /// <summary>回复发送：分条、折叠长回复、引用和撤回。</summary>
 public sealed partial class AiChatPlugin
 {
+    /// <summary>
+    /// 单次发送最多等这么久。适配器偶尔整条请求挂住几分钟（例如网关最后返回 504），
+    /// 不能让一条回复把这个人后面的消息一起拖住；超时后不再等待，适配器那边可能仍会发出，偶尔重复。
+    /// </summary>
+    internal static TimeSpan SendTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>等待一次发送，超时返回 null 并记日志；放弃的发送之后失败也不会产生未观察的异常。</summary>
+    private static async Task<T?> WaitSendAsync<T>(Task<T> send, string what) where T : class
+    {
+        try
+        {
+            return await send.WaitAsync(SendTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            BotLog.Warning($"[AiChat] {what}{SendTimeout.TotalSeconds:0} 秒未完成，不再等待。");
+            _ = send.ContinueWith(static task => _ = task.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            return null;
+        }
+    }
+
     private Task ReplyAssistantAsync(MessageEvent message, bool isGroup, string text) =>
         ReplyFoldableAsync(message, isGroup, text, _config.Behaviour.FoldAboveChars);
 
@@ -30,7 +52,7 @@ public sealed partial class AiChatPlugin
             {
                 if (await delivery.CompleteAsync(text, mention: asReply).ConfigureAwait(false)) continue;
                 if (asReply) await ReplyAsync(message, isGroup, text).ConfigureAwait(false);
-                else await Context.Message.SendMessageAsync(message.Channel, [new TextSegment(text)]).ConfigureAwait(false);
+                else await WaitSendAsync(Context.Message.SendMessageAsync(message.Channel, [new TextSegment(text)]), "分条消息").ConfigureAwait(false);
             }
             catch (Exception ex) when (i > 0)
             {
@@ -103,10 +125,10 @@ public sealed partial class AiChatPlugin
                     segments.Add(new TextSegment(" "));
                 }
                 segments.Add(new RawSegment("qq", "forward", forward));
-                var sent = await Context.Message.SendMessageAsync(message.Channel,
-                    segments).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(sent.MessageId)) return;
-                BotLog.Warning("[AiChat] 折叠回复未返回消息 ID，改用普通文本。");
+                var sent = await WaitSendAsync(Context.Message.SendMessageAsync(message.Channel, segments), "合并转发")
+                    .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(sent?.MessageId)) return;
+                BotLog.Warning(sent is null ? "[AiChat] 折叠回复超时，改用普通文本。" : "[AiChat] 折叠回复未返回消息 ID，改用普通文本。");
             }
             catch (Exception ex)
             {
@@ -118,7 +140,7 @@ public sealed partial class AiChatPlugin
             foreach (var chunk in chunks.Skip(1))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
-                await Context.Message.SendMessageAsync(message.Channel, [new TextSegment(chunk)]).ConfigureAwait(false);
+                await WaitSendAsync(Context.Message.SendMessageAsync(message.Channel, [new TextSegment(chunk)]), "分段回复").ConfigureAwait(false);
             }
             return;
         }
@@ -143,17 +165,11 @@ public sealed partial class AiChatPlugin
 
     private async Task ReplyAsync(MessageEvent message, bool isGroup, string text)
     {
-        if (isGroup)
-        {
-            await ReplyToGroup(message, text).ConfigureAwait(false);
-        }
-        else
-        {
-            await Context.Message.ReplyAsync(message, text).ConfigureAwait(false);
-        }
+        await WaitSendAsync(isGroup ? ReplyToGroup(message, text) : Context.Message.ReplyAsync(message, text), "回复")
+            .ConfigureAwait(false);
     }
 
-    private Task ReplyToGroup(MessageEvent message, string text)
+    private Task<SentMessage> ReplyToGroup(MessageEvent message, string text)
     {
         if (_config.Behaviour.ReplyWithMention)
         {

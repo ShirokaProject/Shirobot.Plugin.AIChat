@@ -14,8 +14,18 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
     // 写时复制：技能在页面上修改后会替换 skill 工具，正在进行的对话继续用拿到的那份。
     private volatile Dictionary<string, IChatTool> _tools = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
+    /// <summary>工具调用轮数的硬上限；多步任务（搜索→读多个页面→执行技能）需要较多轮。</summary>
+    internal const int MaxRoundsLimit = 30;
+    /// <summary>长任务（模型用 send_message 告知用户后）的轮数硬上限，浏览器操作等需要更多步骤。</summary>
+    internal const int LongTaskRoundsLimit = 100;
+    /// <summary>一轮内的上下文管理：清理过时工具结果、过长时压缩进度、长任务轮数。</summary>
+    public ToolContextOptions ContextOptions { get; set; } = new();
     public bool HasTools => _tools.Count > 0;
     public IEnumerable<string> Names => _tools.Keys;
+    /// <summary>只读工具（搜索、网页读取、技能加载等）的名称；它们的结果在历史记录里保留得更完整。</summary>
+    public IReadOnlySet<string> ReadOnlyNames(IReadOnlyList<IChatTool>? contextual = null) =>
+        _tools.Values.Concat(contextual ?? []).OfType<IReadOnlyChatTool>()
+            .Select(tool => tool.Definition.Function.Name).ToHashSet(StringComparer.Ordinal);
     public bool HasReadOnlyTools => _tools.Values.OfType<IReadOnlyChatTool>().Any();
     public string ReadOnlySystemPrompt => string.Join("\n", _tools.Values.OfType<IReadOnlyChatTool>().Select(tool => tool.SystemPrompt)) + (HasReadOnlyTools ? ParallelPrompt : "");
     private const string ParallelPrompt = "\n需要多个互不依赖的查询时，可在同一条回复里发出多个工具调用，系统会并发执行支持并发的调用。有依赖的步骤分轮执行，拿到上一步结果再继续，不要猜测前一步返回值。";
@@ -24,7 +34,10 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
     public static ChatToolRegistry Create(PluginConfig config, Func<string, CancellationToken, Task<string>>? summarizePage = null,
         IReadOnlyList<SkillDefinition>? skills = null, Func<SkillEnv>? skillEnv = null)
     {
-        var registry = new ChatToolRegistry(config.ToolUse.MaxParallelCalls, config.Default.RetryOnTimeoutMaxAttempts, config.Default.RetryOnTimeoutDelayMs);
+        var registry = new ChatToolRegistry(config.ToolUse.MaxParallelCalls, config.Default.RetryOnTimeoutMaxAttempts, config.Default.RetryOnTimeoutDelayMs)
+        {
+            ContextOptions = ToolContextOptions.From(config.ToolUse.Context)
+        };
         if (!config.ToolUse.Enabled) return registry;
         if (config.Skills.Enabled) registry.ReplaceSkills(new SkillTool(skills ?? [], skillEnv?.Invoke()));
         var tavily = config.ToolUse.Tavily;
@@ -65,7 +78,20 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                 if (tool is HttpFetchTool && tools.GetValueOrDefault(name) is HttpFetchTool) tools[name] = tool;
                 else tools.Add(name, tool);
             }
-        maxRounds = Math.Clamp(maxRounds, 1, 8);
+        return await RunAsync(client, model, messages, tools, maxRounds, onContent, ct, readOnlyOnly, maxOutputTokens, verifyFinal)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>工具循环：按轮请求模型、执行工具，直到模型给出最终回答或达到轮数上限。</summary>
+    internal async Task<string> RunAsync(OpenAiClient client, ModelEntry model, List<OpenAiMessage> messages,
+        Dictionary<string, IChatTool> tools, int maxRounds, Func<string, Task>? onContent, CancellationToken ct,
+        bool readOnlyOnly, int? maxOutputTokens, Func<string, IReadOnlySet<string>, string?>? verifyFinal)
+    {
+        maxRounds = Math.Clamp(maxRounds, 1, MaxRoundsLimit);
+        var options = ContextOptions;
+        // 本轮工具记录从这里开始：之前是 system、历史和本次用户消息，清理和压缩都不碰它们。
+        var loopStart = messages.Count;
+        var extended = false;
         var calls = new Dictionary<string, int>(StringComparer.Ordinal);
         var definitions = tools.OrderBy(pair => pair.Key, StringComparer.Ordinal)
             .Select(pair => pair.Value.Definition).ToList();
@@ -166,8 +192,38 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
             messages.AddRange(results);
             foreach (var source in tools.Values.OfType<IToolAttachments>().Distinct())
                 AppendAttachments(messages, source.TakeAttachments());
+
+            // 模型发过进度消息，说明它判断这是耗时任务：放宽本轮轮数上限。
+            if (!extended && options.Enabled && called.Contains(SendMessageTool.Name) && options.LongTaskMaxRounds > maxRounds)
+            {
+                extended = true;
+                BotLog.Info($"[AiChat] 模型已告知用户这是耗时任务，本轮轮数上限 {maxRounds} → {options.LongTaskMaxRounds}。");
+                maxRounds = options.LongTaskMaxRounds;
+            }
+            await ManageContextAsync(client, model, messages, loopStart, options, ct).ConfigureAwait(false);
         }
         throw new InvalidOperationException("工具调用未返回最终回答。");
+    }
+
+    /// <summary>每轮工具执行后：结果过多时批量清除较早的大结果；仍然太长时压缩本轮进度。</summary>
+    private static async Task ManageContextAsync(OpenAiClient client, ModelEntry model, List<OpenAiMessage> messages,
+        int loopStart, ToolContextOptions options, CancellationToken ct)
+    {
+        if (!options.Enabled) return;
+        var cleared = ToolContextManager.ClearOldResults(messages, loopStart, options);
+        if (cleared > 0)
+            BotLog.Info($"[AiChat] 本轮工具结果过多，已清除较早的结果 {cleared} 字，保留最近 {options.KeepRecentResults} 个。");
+        if (!ToolContextManager.NeedsCompaction(messages, loopStart, options)) return;
+        using var _ = Usage.UsageScope.Purpose("tool_compaction");
+        await ToolContextManager.CompactAsync(messages, loopStart, async (request, token) =>
+        {
+            // 独立请求，不带工具，也不推送给用户。
+            var response = await client.ChatWithToolsAsync(model, new OpenAiChatRequest
+            {
+                Model = model.Name, Messages = request, Stream = false, MaxCompletionTokens = 2_000
+            }, token).ConfigureAwait(false);
+            return response.Content ?? "";
+        }, ct).ConfigureAwait(false);
     }
 
     /// <summary>

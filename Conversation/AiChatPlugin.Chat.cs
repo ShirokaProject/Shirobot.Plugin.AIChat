@@ -46,7 +46,29 @@ public sealed partial class AiChatPlugin
         using var pending = _pendingRequests.Register(message);
         // 主动回复依据的消息被撤回时，在回复发出前取消。
         using var abort = proactive?.Abort.Register(() => _ = pending.CancelBeforeReplyAsync());
-        try { await ProcessAiCoreAsync(message, key, prefixToStrip, isGroup, invokedByMention, pending, proactive).ConfigureAwait(false); }
+        try
+        {
+            // 同一个人在同一会话里的消息按顺序处理；会话锁只在读写历史时持有，不同人之间互不等待。
+            // 主动插话不是某个用户的请求，不参与排队。
+            IDisposable? userTurn = null;
+            (ConversationKey, string)? userKey = null;
+            if (proactive is null)
+            {
+                userKey = (key, SenderId(message));
+                userTurn = await WaitForUserTurnAsync(message, isGroup, userKey.Value, pending).ConfigureAwait(false);
+                if (userTurn is not null) _userTurnHolders[userKey.Value] = pending;
+            }
+            try
+            {
+                using (userTurn)
+                    await ProcessAiCoreAsync(message, key, prefixToStrip, isGroup, invokedByMention, pending, proactive).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (userTurn is not null)
+                    _userTurnHolders.TryRemove(new KeyValuePair<(ConversationKey, string), PendingAiRequest>(userKey!.Value, pending));
+            }
+        }
         catch (Exception) when (pending.Token.IsCancellationRequested)
         {
             BotLog.Info("[AiChat] 请求已取消，停止处理。");
@@ -55,6 +77,44 @@ public sealed partial class AiChatPlugin
         {
             if (proactive is not null) proactive.ReplyStarted = pending.ReplyStarted;
         }
+    }
+
+    /// <summary>排队超过这么久时告诉用户上一条还没完成。</summary>
+    internal static TimeSpan UserQueueNoticeAfter = TimeSpan.FromSeconds(10);
+    /// <summary>同一用户的下一条最多等这么久；超过就不再等，直接处理，避免一条卡住的请求拖住后面所有消息。</summary>
+    internal static TimeSpan UserQueueMaxWait = TimeSpan.FromSeconds(90);
+
+    /// <summary>
+    /// 等同一用户的上一条处理完。返回持有的排队位；等待超过上限时返回 null，本条不再排队直接处理
+    /// （之后轮到时自动归还）。等待超过一会儿会按上一条所处的阶段提示用户。
+    /// </summary>
+    private async Task<IDisposable?> WaitForUserTurnAsync(MessageEvent message, bool isGroup,
+        (ConversationKey, string) userKey, PendingAiRequest pending)
+    {
+        var acquire = _userTurnLocks.AcquireAsync(userKey, pending.Token);
+        if (acquire.IsCompleted) return await acquire.ConfigureAwait(false);
+        BotLog.Info("[AiChat] 同一用户的上一条仍在处理，本条排队等待。");
+
+        var started = DateTimeOffset.UtcNow;
+        if (await Task.WhenAny(acquire, Task.Delay(UserQueueNoticeAfter, pending.Token)).ConfigureAwait(false) == acquire)
+            return await acquire.ConfigureAwait(false);
+        pending.Token.ThrowIfCancellationRequested();
+        var sending = _userTurnHolders.TryGetValue(userKey, out var previous) && previous.ReplyStarted;
+        await ReplyAsync(message, isGroup, sending ? "上一条还在发送哦，再等等吧" : "上一条还在处理哦，再等等吧").ConfigureAwait(false);
+
+        var remaining = UserQueueMaxWait - (DateTimeOffset.UtcNow - started);
+        if (remaining > TimeSpan.Zero &&
+            await Task.WhenAny(acquire, Task.Delay(remaining, pending.Token)).ConfigureAwait(false) == acquire)
+            return await acquire.ConfigureAwait(false);
+        pending.Token.ThrowIfCancellationRequested();
+
+        BotLog.Warning($"[AiChat] 同一用户的上一条超过 {UserQueueMaxWait.TotalSeconds:0} 秒仍未完成，本条不再等待，直接处理。");
+        // 轮到时直接归还，不影响之后的排队。
+        _ = acquire.ContinueWith(static task =>
+        {
+            if (task.Status == TaskStatus.RanToCompletion) task.Result.Dispose();
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return null;
     }
 
     private async Task ProcessAiCoreAsync(MessageEvent message, ConversationKey key,
@@ -143,9 +203,13 @@ public sealed partial class AiChatPlugin
         var isSharedMode = chatMode == "shared" && isGroup;
 
         ConversationState? convo = null;
+        // 会话锁只在读取历史、准备请求和写回历史时持有；调用模型和工具期间释放，其他人的请求不用等待。
+        var convoHeld = false;
+        IDisposable? activeTurn = null;
         try
         {
             convo = isSingleMode ? null : await _conversations.AcquireAsync(key, ct).ConfigureAwait(false);
+            convoHeld = convo is not null;
 
             var modelName = isSharedMode
                 ? convo?.SharedModel ?? _config.Default.Model
@@ -208,7 +272,9 @@ public sealed partial class AiChatPlugin
                     ? new TimerTool(_timerScheduler, _config.ToolUse.TimerTool, message) : null;
                 using var memoryTool = convo is not null && _config.ToolUse.Enabled && _config.ToolUse.Memory.Enabled
                     ? new MemoryTool(_memory, _config.ToolUse.Memory, key) : null;
-                var mcpTools = McpTools();
+                // 浏览器等独占 MCP 服务：本次请求第一次调用时取得独占权，请求结束（这个 using 作用域）时归还。
+                var (mcpTools, mcpLeaseOwned) = McpTools($"{key}|{SenderId(message)}", text => ReplyAsync(message, isGroup, text));
+                using var mcpLease = mcpLeaseOwned;
                 var replyStyle = _config.Behaviour.ReplyStyle();
                 var replyModes = replyStyle != "answer";
                 var forceChat = replyStyle == "chat";
@@ -259,9 +325,11 @@ public sealed partial class AiChatPlugin
                 // 被叫到名字时是有人在找机器人，和被 @ 一样可以用工具；只有它自己插话时才限制。
                 var proactiveRefusal = proactive is { Addressed: false } ? "主动插话时不能使用这个工具，请直接回复。" : null;
                 var pluginRefusal = proactive is { Addressed: false } && !_config.ToolUse.PluginTools.AllowProactive ? proactiveRefusal : null;
+                // 长任务开始前和进行中给用户发进度；工具列表每次都相同，主动插话时由 RefusedChatTool 拒绝。
+                using var sendMessage = _config.ToolUse.Enabled ? new SendMessageTool((text, _) => ReplyAsync(message, isGroup, text)) : null;
                 IChatTool[] contextual =
                 [
-                    .. new[] { RefusedChatTool.Wrap(timer, proactiveRefusal), memoryTool, RefusedChatTool.Wrap(imageTool, proactiveRefusal), downloadFetch, RefusedChatTool.Wrap(sendFile, proactiveRefusal), RefusedChatTool.Wrap(createFile, proactiveRefusal) }.OfType<IChatTool>(),
+                    .. new[] { RefusedChatTool.Wrap(sendMessage, proactiveRefusal), RefusedChatTool.Wrap(timer, proactiveRefusal), memoryTool, RefusedChatTool.Wrap(imageTool, proactiveRefusal), downloadFetch, RefusedChatTool.Wrap(sendFile, proactiveRefusal), RefusedChatTool.Wrap(createFile, proactiveRefusal) }.OfType<IChatTool>(),
                     .. conversationReads,
                     .. new[] { RefusedChatTool.Wrap(mentionUser, proactiveRefusal) }.OfType<IChatTool>(),
                     .. mcpTools.Select(tool => RefusedChatTool.Wrap(tool, McpRefusal(message, proactive))!),
@@ -289,6 +357,7 @@ public sealed partial class AiChatPlugin
                 if (sendFile is not null) systemPrompt += "\n" + sendFile.SystemPrompt;
                 if (imageTool is not null) systemPrompt += "\n" + imageTool.SystemPrompt;
                 if (timer is not null) systemPrompt += "\n" + timer.SystemPrompt;
+                if (sendMessage is not null) systemPrompt += "\n" + sendMessage.SystemPrompt;
                 if (memoryTool is not null) systemPrompt += "\n" + memoryTool.SystemPrompt;
                 foreach (var tool in pluginTools)
                     if (!string.IsNullOrWhiteSpace(tool.SystemPrompt)) systemPrompt += "\n" + tool.SystemPrompt;
@@ -356,8 +425,24 @@ public sealed partial class AiChatPlugin
                 var pluginImageCatalog = string.Join("\n", pluginTools.Select(tool => tool.ImageCatalog).Where(text => text.Length > 0).Distinct());
                 if (pluginImageCatalog.Length > 0) references.Add(pluginImageCatalog.Trim('\n'));
                 if (memoryChanges.Length > 0) references.Add(memoryChanges);
+                // 同一会话里其他仍在处理的请求：只附在本次请求末尾，不进 system prompt 和历史，前缀缓存不受影响。
+                var othersInProgress = convo is null ? "" : _activeTurns.Describe(key, DateTimeOffset.UtcNow);
+                if (othersInProgress.Length > 0) references.Add(othersInProgress);
                 if (references.Count > 0)
                     requestExtras.Add(new TextPart(ProgramReference(references)));
+
+                // 历史快照和请求内容都准备好了：释放会话锁再调用模型和工具，期间其他人的请求照常处理。
+                // 本次请求一直基于这份快照，多轮工具调用之间的前缀不受别人写入影响。
+                if (convo is not null)
+                {
+                    activeTurn = _activeTurns.Register(key, proactive is null ? message.Sender.Name ?? message.Sender.Id : "主动插话",
+                        message.GetPlainText(), DateTimeOffset.UtcNow);
+                    if (convoHeld)
+                    {
+                        _conversations.Release(key);
+                        convoHeld = false;
+                    }
+                }
 
                 string assistantText;
                 // 工具循环会把本轮的 tool_calls 和结果追加到消息列表；回复后据此写一条程序记录进历史。
@@ -542,14 +627,33 @@ public sealed partial class AiChatPlugin
                 if (convo is not null)
                 {
                     // 工具调用本身不进历史；只存文字时模型会模仿“已提交”之类的说法而不调用工具，所以附上实际执行记录。
-                    var toolRecord = toolTranscript is null ? "" : ToolCallRecord.Describe(toolTranscript.Skip(toolTranscriptStart).ToList());
+                    var toolRecord = toolTranscript is null ? "" : ToolCallRecord.Describe(toolTranscript.Skip(toolTranscriptStart).ToList(),
+                        _tools.ReadOnlyNames(contextualTools));
                     var assistantTurn = new ChatTurn(
                         "assistant",
                         toolRecord.Length == 0 ? [new TextPart(assistantText)] : [new TextPart(toolRecord), new TextPart(assistantText)],
                         DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                    await _conversations.AppendTurnsAsync(convo, userTurn, assistantTurn).ConfigureAwait(false);
-                    // 回复后的压缩放到后台：总结期间不占会话锁，群里继续 @ 也不用等；完成时只改写一次前缀。
-                    if (!attemptedCompaction && NeedsCompaction(convo)) ScheduleBackgroundCompaction(convo.Key, model);
+                    // 处理期间别人的轮次可能已经写入：重新拿锁读最新历史，按完成顺序追加到末尾，从不插回中间，
+                    // 已缓存的前缀因此保持不变。期间被 #clear 清空过就不再写入，避免旧话题混进新历史。
+                    // 回复已经发出，写历史不再响应取消。
+                    if (convoHeld)
+                    {
+                        _conversations.Release(key);
+                        convoHeld = false;
+                    }
+                    var latest = await _conversations.AcquireAsync(key, CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        if (latest.ClearedAt != convo.ClearedAt)
+                            BotLog.Info("[AiChat] 处理期间会话已被清空，本轮不写入历史。");
+                        else
+                        {
+                            await _conversations.AppendTurnsAsync(latest, userTurn, assistantTurn).ConfigureAwait(false);
+                            // 回复后的压缩放到后台：总结期间不占会话锁，群里继续 @ 也不用等；完成时只改写一次前缀。
+                            if (!attemptedCompaction && NeedsCompaction(latest)) ScheduleBackgroundCompaction(latest.Key, model);
+                        }
+                    }
+                    finally { _conversations.Release(key); }
                 }
 
             }
@@ -560,7 +664,8 @@ public sealed partial class AiChatPlugin
         }
         finally
         {
-            if (convo is not null) _conversations.Release(key);
+            activeTurn?.Dispose();
+            if (convoHeld) _conversations.Release(key);
         }
     }
 }
