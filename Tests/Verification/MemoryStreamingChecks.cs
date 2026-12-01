@@ -46,7 +46,7 @@ internal static class MemoryStreamingChecks
             var current = new ChatTurn("user", [new TextPart("follow up: \"quoted\"\n中文")], 2);
             var messages = (List<OpenAiMessage>)typeof(AiChatPlugin).GetMethod("BuildOpenAiMessages", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .Invoke(plugin, new object?[] { "system", history, current, null, true })!;
-            Check(messages[1].Content is ChatMessageDescriptor { HasImage: false } && messages[^1].Content is ChatMessageDescriptor { HasImage: true }, "Historical images must remain file descriptors at the request tail.");
+            Check(messages[1].Content is ChatMessageDescriptor { HasImage: true } && messages[^1].Content is ChatMessageDescriptor { HasImage: false }, "Remembered images must stay as file descriptors in their own message.");
             var request = new OpenAiChatRequest { Model = "test", Messages = messages, Stream = true, Temperature = .5, MaxCompletionTokens = 123,
                 Tools = [new OpenAiTool { Function = new OpenAiToolFunction { Name = "test_tool", Description = "test", Parameters = new { type = "object" } } }] };
             request.Messages.Add(new OpenAiMessage { Role = "assistant", Content = "checking", ReasoningContent = "reason",
@@ -58,7 +58,7 @@ internal static class MemoryStreamingChecks
                 await content.CopyToAsync(buffer);
                 using var json = JsonDocument.Parse(buffer.ToArray());
                 var r = json.RootElement;
-                Check(r.GetProperty("messages")[2].GetProperty("content").EnumerateArray().Single(part => part.TryGetProperty("image_url", out _)).GetProperty("image_url").GetProperty("url").GetString() == expected,
+                Check(r.GetProperty("messages")[1].GetProperty("content").EnumerateArray().Single(part => part.TryGetProperty("image_url", out _)).GetProperty("image_url").GetProperty("url").GetString() == expected,
                     "Historical image payload must be byte-equivalent.");
                 Check(r.GetProperty("tools")[0].GetProperty("function").GetProperty("name").GetString() == "test_tool"
                     && r.GetProperty("messages")[4].GetProperty("tool_call_id").GetString() == "call1"

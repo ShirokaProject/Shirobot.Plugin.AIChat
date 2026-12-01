@@ -90,7 +90,9 @@ public sealed class HistorySection
         "事实与约定：已确认的事实、做出的决定、对机器人的要求或设定\n" +
         "进行中：未完成的话题、待办、答应过的事\n" +
         "近期话题：最近聊过的主要内容，每项一句话\n" +
-        "保留名字、数字、时间等具体细节，删除寒暄和已经过时的内容。总长度控制在 800 字以内。";
+        "保留名字、数字、时间等具体细节，删除寒暄和已经过时的内容。";
+    /// <summary>1.4.13 及之前的默认值：摘要总长固定 800 字。现在长度随历史预算放宽，升级时换成 <see cref="DefaultCompactPrompt"/>。</summary>
+    public const string FixedLengthCompactPrompt = DefaultCompactPrompt + "总长度控制在 800 字以内。";
     /// <summary>旧版本的默认值，加载时升级为新的结构化记忆提示词。</summary>
     public const string PreviousCompactPrompt = "请用简洁的中文总结以下对话的关键信息和结论，保留重要的事实、决定和上下文。";
     public const string LegacyCompactPrompt = PreviousCompactPrompt + "不要使用Markdown格式。";
@@ -118,14 +120,29 @@ public sealed class HistorySection
     /// <summary>
     /// 用于估算何时触发历史压缩的 Token 预算。
     /// </summary>
-    [ConfigField("历史估算用量超过此预算的 75% 时，在回复后自动压缩成历史摘要；超过 100% 时在回复前压缩。压缩后保留的原文和分块大小按它推算，不要超过聊天模型的上下文窗口。", Label = "历史压缩 Token 预算", Min = 1000)]
-    public int MaxTokens { get; set; } = 128000;
+    [ConfigField("历史估算用量超过此预算的 75% 时，在回复后自动压缩成历史摘要；超过 100% 时在回复前压缩。压缩后保留的原文、分块大小和摘要长度上限按它推算，不要超过聊天模型的上下文窗口。", Label = "历史压缩 Token 预算", Min = 1000)]
+    public int MaxTokens { get; set; } = 180000;
 
-    /// <summary>在后续请求中重新发送图片的最近用户轮次数。0 表示只保留文字摘要。</summary>
-    [ConfigField("后续请求重新发送图片的最近用户轮数；0 仅保留文字摘要。", Label = "图片记忆轮数", Min = 0)]
+    [ConfigField("会话闲置这么多分钟后，如果历史超过“闲置压缩阈值”，就在后台提前压缩。闲置后上游缓存基本已过期，这时压缩不浪费缓存，下次有人说话时请求也更小；0 表示关闭。", Label = "闲置压缩等待（分钟）", Min = 0)]
+    public int IdleCompactMinutes { get; set; } = 60;
+
+    [ConfigField("闲置压缩只处理历史估算超过这么多 Token 的会话；超过“历史压缩 Token 预算”的 75% 时，回复后本来就会压缩。", Label = "闲置压缩阈值（Token）", Min = 1000)]
+    public int IdleCompactTokens { get; set; } = 80000;
+
+    [ConfigField("闲置压缩后保留的最近原文；比普通压缩多留一些，最近聊过的内容不进摘要。", Label = "闲置压缩保留原文（Token）", Min = 1000)]
+    public int IdleCompactKeepTokens { get; set; } = 24000;
+
+    [ConfigField("压缩前把要并入摘要的原文追加到会话归档，模型可以用 search_history 按关键词或日期查回原话；#clear 时一起删除。", Label = "归档压缩前的原文")]
+    public bool ArchiveCompacted { get; set; } = true;
+
+    [ConfigField("归档原文保留的天数，超过的每天清理一次；0 表示永久保留。", Label = "归档保留天数", Min = 0)]
+    public int ArchiveRetentionDays { get; set; } = 90;
+
+    /// <summary>后续请求至少保留原图的最近用户轮次数。0 表示只发送本条消息的图片。</summary>
+    [ConfigField("后续请求至少保留最近多少轮用户消息的原图；0 只发本条消息的图片。大于 0 时图片留在原消息位置，更早的图片在总数超过上限时成批移除，前缀缓存不会每轮都断。", Label = "图片记忆轮数", Min = 0)]
     public int ImageMemoryTurns { get; set; } = 0;
 
-    [ConfigField("每次请求最多携带多少张图片，优先本条和引用图片，再取最近历史图片；图片统一置于请求末尾。", Label = "每次请求图片上限", Min = 1, Max = 16)]
+    [ConfigField("每次请求最多携带多少张图片，优先本条和引用图片，再取最近历史图片。", Label = "每次请求图片上限", Min = 1, Max = 16)]
     public int MaxImagesPerRequest { get; set; } = 4;
 
     [ConfigField("群聊中被 @ 或用 #ai 时，附上群里最近多少条消息，帮助理解大家在聊什么；新增上下文随成功对话保存，后续自动去重。优先通过适配器的历史消息接口获取，不支持时使用插件运行期间记录的普通消息。0 表示不附带。", Label = "群聊上下文消息数", Min = 0, Max = 100)]

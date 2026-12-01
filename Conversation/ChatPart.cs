@@ -28,6 +28,8 @@ public sealed record ImagePart(
     [property: JsonIgnore] byte[]? InlineBytes = null) : ChatPart
 {
     internal const string HistoryPlaceholder = "[图片；需要发送的内容附在本次请求末尾。]";
+    /// <summary>图片记忆开启时，没有随本次请求发送的历史图片在原位置的占位。</summary>
+    internal const string NotAttachedPlaceholder = "[图片；本次请求未附带原图，需要时可按消息 ID 重新读取]";
 
     /// <summary>
     /// 生图完成后写进历史的说明。工具调用本身不进历史，只写“生成图片：提示词”时，

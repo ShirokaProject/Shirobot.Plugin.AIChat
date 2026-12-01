@@ -151,6 +151,9 @@ internal sealed class ConversationStore
         {
             var path = GetConversationFile(key);
             if (File.Exists(path)) File.Delete(path);
+            // 归档是压缩前的原文，#clear 要求忘掉的内容也包括它。
+            var archive = GetArchiveFile(key);
+            if (File.Exists(archive)) File.Delete(archive);
         }
         catch (Exception ex)
         {
@@ -349,6 +352,92 @@ internal sealed class ConversationStore
             BotLog.Warning($"[AiChat] 写入会话文件失败 {path}: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// 把即将并入摘要的原文追加到会话归档。只追加不改写；压缩重试可能让同一条出现两次，检索时按落盘内容去重。
+    /// 调用方必须持有会话锁（或在压缩写回前调用）。失败只记日志，不阻止压缩。
+    /// </summary>
+    public async Task AppendArchiveAsync(ConversationKey key, IReadOnlyList<ChatTurn> turns)
+    {
+        if (!_persist || turns.Count == 0) return;
+        var path = GetArchiveFile(key);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, bufferSize: 4096, useAsync: true);
+            await using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+            foreach (var turn in turns)
+                await writer.WriteLineAsync(PluginJson.Serialize(StripTransientPayloads(turn), _jsonOptions)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            BotLog.Warning($"[AiChat] 写入会话归档失败 {path}: {ex.Message}");
+        }
+    }
+
+    /// <summary>读取会话归档，按时间顺序、去掉重复写入的行。归档不存在时返回空列表。</summary>
+    public List<ChatTurn> ReadArchive(ConversationKey key)
+    {
+        var result = new List<ChatTurn>();
+        var path = GetArchiveFile(key);
+        if (!_persist || !File.Exists(path)) return result;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            foreach (var line in File.ReadLines(path, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line) || !seen.Add(line)) continue;
+                try
+                {
+                    if (PluginJson.Deserialize<ChatTurn>(line, _jsonOptions) is { } turn) result.Add(UpgradeGeneratedImageRecord(turn));
+                }
+                catch (JsonException) { }
+            }
+        }
+        catch (Exception ex)
+        {
+            BotLog.Warning($"[AiChat] 读取会话归档失败 {path}: {ex.Message}");
+        }
+        result.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
+        return result;
+    }
+
+    /// <summary>删除所有归档里早于 cutoff 的行；文件变空时删除文件。返回删掉的行数。</summary>
+    public int PruneArchives(DateTimeOffset cutoff)
+    {
+        if (!_persist || !Directory.Exists(_conversationsDir)) return 0;
+        var removed = 0;
+        var cutoffMs = cutoff.ToUnixTimeMilliseconds();
+        foreach (var path in Directory.EnumerateFiles(_conversationsDir, "*" + ArchiveSuffix))
+        {
+            try
+            {
+                var lines = File.ReadAllLines(path, Encoding.UTF8);
+                var kept = lines.Where(line =>
+                {
+                    if (string.IsNullOrWhiteSpace(line)) return false;
+                    try { return PluginJson.Deserialize<ChatTurn>(line, _jsonOptions) is not { } turn || turn.Timestamp >= cutoffMs; }
+                    catch (JsonException) { return true; }
+                }).ToArray();
+                if (kept.Length == lines.Length) continue;
+                removed += lines.Length - kept.Length;
+                if (kept.Length == 0) { File.Delete(path); continue; }
+                var temporary = path + ".tmp";
+                File.WriteAllLines(temporary, kept, new UTF8Encoding(false));
+                File.Move(temporary, path, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                BotLog.Warning($"[AiChat] 清理会话归档失败 {Path.GetFileName(path)}: {ex.Message}");
+            }
+        }
+        return removed;
+    }
+
+    private const string ArchiveSuffix = ".archive.jsonl";
+
+    private string GetArchiveFile(ConversationKey key)
+        => Path.Combine(_conversationsDir, key.ToFileSafeString() + ArchiveSuffix);
 
     private string GetConversationFile(ConversationKey key)
         => Path.Combine(_conversationsDir, key.ToFileSafeString() + ".jsonl");

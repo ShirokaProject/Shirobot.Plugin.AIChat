@@ -21,6 +21,14 @@ public sealed partial class AiChatPlugin
     private int CompactKeepTokens => Math.Min(16_000, CompactionTokenBudget / 4);
     private int CompactKeepTurns => Math.Min(32, Math.Max(1, CompactionTurnLimit / 4));
     private int CompactChunkTokens => Math.Clamp(CompactionTokenBudget / 4, MinCompactChunkTokens, 24_000);
+    /// <summary>历史摘要的字数上限：预算的 1/60，800–4000 字（180K 预算约 3000 字）。摘要在 system prompt 里，会话中途能被缓存。</summary>
+    internal int SummaryCharLimit => Math.Clamp(CompactionTokenBudget / 60, 800, 4000);
+    private int IdleCompactKeepTokens => Math.Max(1000, _config.History.IdleCompactKeepTokens);
+
+    /// <summary>闲置压缩：历史估算超过闲置阈值，且还有能并入摘要的原文。</summary>
+    internal bool NeedsIdleCompaction(ConversationState convo) =>
+        convo.Turns.Sum(turn => (long)EstimateTurnTokens(turn)) > Math.Max(1000, _config.History.IdleCompactTokens) &&
+        CountMessagesToCompactKeeping(convo.Turns, IdleCompactKeepTokens) > 0;
 
     /// <summary>
     /// Context compact：轮数达到压缩阈值的 80% 或历史估算 token 超过预算的 75% 时，
@@ -31,9 +39,12 @@ public sealed partial class AiChatPlugin
         convo.Turns.Count >= CompactionTurnLimit * 8L / 5 ||
         convo.Turns.Sum(turn => (long)EstimateTurnTokens(turn)) > CompactionTokenBudget * 3L / 4;
 
-    private int CountMessagesToCompact(IReadOnlyList<ChatTurn> messages)
+    private int CountMessagesToCompact(IReadOnlyList<ChatTurn> messages) => CountMessagesToCompactKeeping(messages, CompactKeepTokens);
+
+    /// <summary>保留最近 keepTokens 的原文（且不超过保留轮数）时，开头有多少条可以并入摘要。</summary>
+    private int CountMessagesToCompactKeeping(IReadOnlyList<ChatTurn> messages, int keepTokens)
     {
-        var keepTokenLimit = CompactKeepTokens;
+        var keepTokenLimit = keepTokens;
         var keepTurnLimit = CompactKeepTurns;
         var firstKept = messages.Count;
         var keptTurns = 0;
@@ -162,12 +173,18 @@ public sealed partial class AiChatPlugin
 
     private void ScheduleBackgroundCompaction(ConversationKey key, ModelEntry model)
     {
-        if (_backgroundStop.IsCancellationRequested) return;
+        _ = StartBackgroundCompaction(key, model, idle: false);
+    }
+
+    /// <summary>启动后台压缩；同一会话已有压缩在跑时返回 null。返回的任务完成时压缩已结束（无论成败）。</summary>
+    private Task? StartBackgroundCompaction(ConversationKey key, ModelEntry model, bool idle)
+    {
+        if (_backgroundStop.IsCancellationRequested) return null;
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_backgroundCompactions.TryAdd(key, started.Task)) return;
+        if (!_backgroundCompactions.TryAdd(key, started.Task)) return null;
         _ = Task.Run(async () =>
         {
-            try { await RunBackgroundCompactionAsync(key, model, _backgroundStop.Token).ConfigureAwait(false); }
+            try { await RunBackgroundCompactionAsync(key, model, _backgroundStop.Token, idle).ConfigureAwait(false); }
             catch (OperationCanceledException) when (_backgroundStop.IsCancellationRequested) { }
             catch (Exception ex) { BotLog.Warning($"[AiChat] 后台压缩异常: {ex.Message}"); }
             finally
@@ -176,32 +193,37 @@ public sealed partial class AiChatPlugin
                 started.TrySetResult();
             }
         });
+        return started.Task;
     }
 
     /// <summary>
     /// 后台压缩：先在会话锁里取出要压缩的开头原文，释放锁后在副本上分块总结，最后再拿锁检查开头没被改动
     /// （期间没有 #clear 或其他压缩），把新摘要和压缩后仍在的原文（含期间新增的对话）一次写回。
     /// 期间的聊天请求照常追加在旧前缀后面，缓存不受影响；写回只让前缀变化一次，和同步压缩相同。
+    /// idle 为 true 时是闲置压缩：按闲置阈值判断、保留更多最近原文，不受普通压缩的退避限制。
     /// </summary>
-    private async Task RunBackgroundCompactionAsync(ConversationKey key, ModelEntry model, CancellationToken ct)
+    private async Task RunBackgroundCompactionAsync(ConversationKey key, ModelEntry model, CancellationToken ct, bool idle = false)
     {
         ConversationState work;
         List<string> original;
+        List<ChatTurn> compactedTurns;
         string? baseSummary;
+        var label = idle ? "闲置压缩" : "后台压缩";
         var convo = await _conversations.AcquireAsync(key, ct).ConfigureAwait(false);
         try
         {
-            if (!NeedsCompaction(convo) || InCompactionBackoff(key)) return;
-            var count = CountMessagesToCompact(convo.Turns);
+            if (idle ? !NeedsIdleCompaction(convo) : (!NeedsCompaction(convo) || InCompactionBackoff(key))) return;
+            var count = idle ? CountMessagesToCompactKeeping(convo.Turns, IdleCompactKeepTokens) : CountMessagesToCompact(convo.Turns);
             if (count == 0) return;
             baseSummary = convo.Summary;
-            original = convo.Turns.Take(count).Select(_conversations.Fingerprint).ToList();
+            compactedTurns = convo.Turns.Take(count).ToList();
+            original = compactedTurns.Select(_conversations.Fingerprint).ToList();
             work = new ConversationState(key) { Summary = convo.Summary, MemorySnapshot = convo.MemorySnapshot };
             work.Turns.AddRange(convo.Turns.Take(count));
         }
         finally { _conversations.Release(key); }
 
-        BotLog.Info($"[AiChat] 后台压缩开始: {original.Count} 条原文并入历史摘要。");
+        BotLog.Info($"[AiChat] {label}开始: {original.Count} 条原文并入历史摘要。");
         var (compacted, chunks) = await CompactLeadingTurnsAsync(work, original.Count, model, persistChunks: false, ct).ConfigureAwait(false);
         if (compacted == 0)
         {
@@ -215,15 +237,17 @@ public sealed partial class AiChatPlugin
             if (current.Summary != baseSummary || current.Turns.Count < compacted ||
                 !current.Turns.Take(compacted).Select(_conversations.Fingerprint).SequenceEqual(original.Take(compacted)))
             {
-                BotLog.Info("[AiChat] 后台压缩期间历史已被清空或改写，放弃本次结果。");
+                BotLog.Info($"[AiChat] {label}期间历史已被清空或改写，放弃本次结果。");
                 return;
             }
+            if (_config.History.ArchiveCompacted)
+                await _conversations.AppendArchiveAsync(key, compactedTurns.Take(compacted).ToList()).ConfigureAwait(false);
             var rewritten = new ConversationState(key) { Summary = work.Summary, MemorySnapshot = work.MemorySnapshot };
             rewritten.Turns.AddRange(current.Turns.Skip(compacted));
             await _conversations.RewriteAsync(rewritten, throwOnFailure: true).ConfigureAwait(false);
             RecordCompactionResult(key, success: !NeedsCompaction(rewritten));
             var keptTokens = rewritten.Turns.Sum(turn => (long)EstimateTurnTokens(turn));
-            BotLog.Info($"[AiChat] 后台压缩完成: {chunks} 块共 {compacted} 条消息并入历史摘要, 保留 {rewritten.Turns.Count} 条原文 (估算 {keptTokens} tokens), 摘要 {rewritten.Summary?.Length ?? 0} 字:\n{ForLog(rewritten.Summary ?? "")}");
+            BotLog.Info($"[AiChat] {label}完成: {chunks} 块共 {compacted} 条消息并入历史摘要, 保留 {rewritten.Turns.Count} 条原文 (估算 {keptTokens} tokens), 摘要 {rewritten.Summary?.Length ?? 0} 字:\n{ForLog(rewritten.Summary ?? "")}");
         }
         finally { _conversations.Release(key); }
     }
@@ -300,6 +324,7 @@ public sealed partial class AiChatPlugin
             catch (Exception ex) { BotLog.Warning($"[AiChat] 压缩时读取记忆本失败，本次不提取记忆: {ex.Message}"); }
         }
 
+        var summaryLimit = SummaryCharLimit;
         var input = new StringBuilder();
         input.AppendLine("【已有历史摘要】").AppendLine(string.IsNullOrWhiteSpace(convo.Summary) ? "（暂无）" : convo.Summary)
             .AppendLine().AppendLine("【新增对话】").Append(transcript);
@@ -308,6 +333,8 @@ public sealed partial class AiChatPlugin
                 .AppendLine().Append(CompactMemoryInstruction(maxMemoryChars));
         else
             input.AppendLine().Append("请输出合并后的完整历史摘要。");
+        // 摘要上限随预算放宽；原文另有归档可查，摘要里记清时间和话题，方便之后按它去查。
+        input.AppendLine().Append($"历史摘要总长度控制在 {summaryLimit} 字以内；近期话题尽量带上日期，便于之后按日期查原文。");
         var summaryMessages = new List<OpenAiMessage>
         {
             new()
@@ -320,7 +347,7 @@ public sealed partial class AiChatPlugin
             new() { Role = "user", Content = input.ToString() }
         };
 
-        var outputLimit = notes is null ? 2048 : 3072;
+        var outputLimit = Math.Max(2048, summaryLimit * 3 / 2 + (notes is null ? 256 : 1024));
         var response = (await ExecuteTextWithFallbackAsync(model, requestModel => _openAi.ChatAsync(
             _config.Default, requestModel, new OpenAiChatRequest
             {
@@ -366,7 +393,13 @@ public sealed partial class AiChatPlugin
         // so AppendTurnsAsync can still save the current pair.
         var rewritten = new ConversationState(convo.Key) { Summary = summary, MemorySnapshot = snapshot };
         rewritten.Turns.AddRange(convo.Turns.Skip(compactCount));
-        if (persist) await _conversations.RewriteAsync(rewritten, throwOnFailure: true).ConfigureAwait(false);
+        if (persist)
+        {
+            // 原文先进归档再从会话里删掉；重写失败时这些行会在下次压缩时再归档一次，检索时去重。
+            if (_config.History.ArchiveCompacted)
+                await _conversations.AppendArchiveAsync(convo.Key, convo.Turns.Take(compactCount).ToList()).ConfigureAwait(false);
+            await _conversations.RewriteAsync(rewritten, throwOnFailure: true).ConfigureAwait(false);
+        }
         convo.Turns.RemoveRange(0, compactCount);
         convo.Summary = summary;
         convo.MemorySnapshot = snapshot;

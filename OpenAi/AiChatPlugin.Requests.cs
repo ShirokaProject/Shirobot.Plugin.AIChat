@@ -93,8 +93,10 @@ public sealed partial class AiChatPlugin
         IReadOnlyList<ChatPart>? extras = null)
         => BuildVisionMessages(systemPrompt, history, currentUserTurn, true, extras);
 
-    // Historical text is serialized identically whether an image expires or is selected again.
-    // Only the vision payload at the end of the current user message changes; cache files remain available for explicit image tools.
+    /// <summary>
+    /// 拼装发送给模型的消息。图片记忆轮数为 0 时只发本条消息的图片，附在最后一条消息末尾；
+    /// 大于 0 时图片留在各自原来的消息里（见 <see cref="SelectInlineImages"/>），已发过的图片下一轮仍在同一位置，前缀缓存不断。
+    /// </summary>
     /// <param name="extras">只属于本次请求的内容（会话上下文、程序附加参考等），单独成一条放在当前用户消息之后，不进历史。</param>
     internal List<ChatMessageDescriptor> BuildVisionMessages(string systemPrompt, IReadOnlyList<ChatTurn> history, ChatTurn current, bool supportsVision,
         IReadOnlyList<ChatPart>? extras = null)
@@ -103,11 +105,15 @@ public sealed partial class AiChatPlugin
         {
             new() { Role = "system", Segments = [new() { Kind = SegmentKind.Text, Text = systemPrompt }] }
         };
+        var limit = Math.Clamp(_config.History.MaxImagesPerRequest, 1, 16);
+        var inline = supportsVision && _config.History.ImageMemoryTurns > 0 ? SelectInlineImages(history, current, limit) : null;
         // 程序记录存在助手消息里，发送时移到下一条用户消息开头：留在助手消息里时模型会当成自己说过的话并照着写。
         var records = new List<string>();
-        ChatMessageDescriptor UserWithRecords(ChatTurn turn)
+        ChatMessageDescriptor UserWithRecords(ChatTurn turn, int index)
         {
-            var descriptor = TurnToDescriptor(turn, false);
+            var descriptor = inline is null
+                ? TurnToDescriptor(turn, false)
+                : TurnToDescriptor(turn, part => inline.Contains((index, part)), ImagePart.NotAttachedPlaceholder);
             if (records.Count == 0) return descriptor;
             descriptor.Segments.Insert(0, new ContentSegment
             {
@@ -117,11 +123,12 @@ public sealed partial class AiChatPlugin
             records.Clear();
             return descriptor;
         }
-        foreach (var turn in history)
+        for (var index = 0; index < history.Count; index++)
         {
+            var turn = history[index];
             if (turn.Role != "assistant")
             {
-                messages.Add(UserWithRecords(turn));
+                messages.Add(UserWithRecords(turn, index));
                 continue;
             }
             var texts = turn.Parts.OfType<TextPart>().Select(part => part.Text).ToList();
@@ -134,47 +141,66 @@ public sealed partial class AiChatPlugin
                     Segments = [new ContentSegment { Kind = SegmentKind.Text, Text = reply }]
                 });
         }
-        messages.Add(UserWithRecords(current));
+        messages.Add(UserWithRecords(current, history.Count));
         if (extras is { Count: > 0 }) messages.Add(TurnToDescriptor(new ChatTurn("user", [.. extras], current.Timestamp), false));
+        if (inline is not null)
+        {
+            BotLog.Info($"[AiChat] 本轮携带图片 {inline.Count} 张（留在原消息中），上限 {limit}，历史图片记忆轮数 {_config.History.ImageMemoryTurns}");
+            return messages;
+        }
         if (!supportsVision) return messages;
 
         var selected = new List<ChatPart>();
-        var limit = Math.Clamp(_config.History.MaxImagesPerRequest, 1, 16);
-        var count = 0;
-        void AddImages(ChatTurn turn, string label)
+        foreach (var image in current.Parts.OfType<ImagePart>().Take(limit))
         {
-            foreach (var image in turn.Parts.OfType<ImagePart>())
-            {
-                if (count >= limit) break;
-                selected.Add(new TextPart(label));
-                selected.Add(image);
-                count++;
-            }
+            selected.Add(new TextPart("[本条用户消息或引用中的图片]"));
+            selected.Add(image);
         }
-        AddImages(current, "[本条用户消息或引用中的图片]");
-        for (var i = history.Count - 1; i >= 0 && count < limit; i--)
-            if (ShouldIncludeHistoryImages(history, i)) AddImages(history[i], HistoryImageLabel(history[i]));
         // 图片并进最后一条消息（有本次附加内容时就是那一条），不再单独成一条：上游常在“最后一条消息之前”留缓存点，
         // 图片单独一条时那个点落在会被换掉的附加内容之后，下一轮对不上，只能退回很早的缓存。
-        if (count > 0) messages[^1].Segments.AddRange(TurnToDescriptor(new ChatTurn("user", selected, current.Timestamp), true).Segments);
-        BotLog.Info($"[AiChat] 本轮携带图片 {count} 张，上限 {limit}，历史图片记忆轮数 {_config.History.ImageMemoryTurns}");
+        if (selected.Count > 0) messages[^1].Segments.AddRange(TurnToDescriptor(new ChatTurn("user", selected, current.Timestamp), true).Segments);
+        BotLog.Info($"[AiChat] 本轮携带图片 {selected.Count / 2} 张，上限 {limit}，历史图片记忆轮数 0");
         return messages;
     }
 
     /// <summary>
-    /// 历史图片附在当前消息之后，不写明来源时模型会以为是当前用户刚发的；标出发送者和时间，并说明不是本次发送。
+    /// 图片记忆开启时，选出本次请求里以原图发送的图片，返回 (轮次下标, 片段下标)；本条消息的轮次下标为 history.Count。
+    /// <para>
+    /// 按时间给用户消息里的图片编号，保留从某个起点开始的所有图片。起点只随图片总数成批前移：
+    /// 没有新图时起点不变，已经发过的图片下一轮原样再发，前缀一直能命中；新图把总数推过上限时，
+    /// 起点一次前移若干张，前缀只在这时断一次，而不是每轮都把旧图挪到末尾重发。
+    /// </para>
+    /// <para>最近 ImageMemoryTurns 轮和本条消息的图片一定保留；超出上限时优先本条消息的图片，再取最近的。</para>
     /// </summary>
-    internal static string HistoryImageLabel(ChatTurn turn)
+    internal HashSet<(int Turn, int Part)> SelectInlineImages(IReadOnlyList<ChatTurn> history, ChatTurn current, int limit)
     {
-        var first = turn.Parts.OfType<TextPart>().FirstOrDefault()?.Text ?? "";
-        var speaker = HistorySpeaker().Match(first);
-        var who = speaker.Success ? $"{speaker.Groups[1].Value}({speaker.Groups[2].Value}) " : "之前的消息中";
-        var time = DateTimeOffset.FromUnixTimeMilliseconds(turn.Timestamp).ToLocalTime().ToString("MM-dd HH:mm");
-        return $"[历史图片：{who}在 {time} 发送或引用的图片，不是当前用户这次发的；只在当前消息提到或明显相关时参考]";
-    }
+        var slots = new List<(int Turn, int Part)>();
+        var required = 0;
+        for (var t = 0; t <= history.Count; t++)
+        {
+            var turn = t == history.Count ? current : history[t];
+            if (turn.Role != "user") continue;
+            var isRequired = t == history.Count || ShouldIncludeHistoryImages(history, t);
+            for (var p = 0; p < turn.Parts.Count; p++)
+            {
+                if (turn.Parts[p] is not ImagePart) continue;
+                slots.Add((t, p));
+                if (isRequired) required++;
+            }
+        }
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"^\[([^\]/\n]+)/(\d+)\]")]
-    private static partial System.Text.RegularExpressions.Regex HistorySpeaker();
+        var currentCount = slots.Count(slot => slot.Turn == history.Count);
+        if (currentCount >= limit)
+            return [.. slots.Where(slot => slot.Turn == history.Count).Take(limit)];
+        if (required >= limit)
+            return [.. slots.Skip(slots.Count - limit)];
+
+        // 每次前移的步长：上限减去记忆轮数，至少 1。上限 4、记忆 1 轮时，每多 3 张新图才断一次前缀。
+        var step = Math.Max(1, limit - Math.Max(1, _config.History.ImageMemoryTurns));
+        var start = slots.Count <= limit ? 0 : (slots.Count - limit + step - 1) / step * step;
+        start = Math.Min(start, slots.Count - required);
+        return [.. slots.Skip(start)];
+    }
 
     private bool ShouldIncludeHistoryImages(IReadOnlyList<ChatTurn> history, int index)
     {
@@ -191,7 +217,11 @@ public sealed partial class AiChatPlugin
         return false;
     }
 
-    private ChatMessageDescriptor TurnToDescriptor(ChatTurn turn, bool includeImages)
+    private ChatMessageDescriptor TurnToDescriptor(ChatTurn turn, bool includeImages) =>
+        TurnToDescriptor(turn, _ => includeImages, ImagePart.HistoryPlaceholder);
+
+    /// <param name="includeImageAt">按片段下标决定这张图发原图还是占位文字。</param>
+    private ChatMessageDescriptor TurnToDescriptor(ChatTurn turn, Func<int, bool> includeImageAt, string placeholder)
     {
         if (turn.Role == "assistant")
         {
@@ -204,18 +234,18 @@ public sealed partial class AiChatPlugin
         }
 
         var segments = new List<ContentSegment>();
-        foreach (var p in turn.Parts)
+        for (var index = 0; index < turn.Parts.Count; index++)
         {
-            switch (p)
+            switch (turn.Parts[index])
             {
                 case TextPart tp when !string.IsNullOrEmpty(tp.Text):
                     segments.Add(new ContentSegment { Kind = SegmentKind.Text, Text = tp.Text });
                     break;
 
                 case ImagePart ip:
-                    if (!includeImages)
+                    if (!includeImageAt(index))
                     {
-                        segments.Add(new ContentSegment { Kind = SegmentKind.Text, Text = ImagePart.HistoryPlaceholder });
+                        segments.Add(new ContentSegment { Kind = SegmentKind.Text, Text = placeholder });
                         break;
                     }
 

@@ -26,11 +26,6 @@ internal static class ReplyModeChecks
         Check(capped.Messages.SequenceEqual(["1", "2\n3\n4"]), "Extra chat lines must merge into the last message.");
         var answer = ParsedReply.Parse("[answer]\n第一段\n\n第二段", 4);
         Check(answer.Mode == ReplyMode.Answer && answer.Messages.Single() == "第一段\n\n第二段", "Answer mode must keep the full text.");
-        var at = new DateTimeOffset(2026, 11, 20, 20, 28, 0, TimeSpan.FromHours(8));
-        var label = AiChatPlugin.HistoryImageLabel(new ChatTurn("user", [new TextPart("[张三/123456] [引用消息 #100]")], at.ToUnixTimeMilliseconds()));
-        Check(label.Contains("张三(123456)") && label.Contains(at.ToLocalTime().ToString("MM-dd HH:mm")) && label.Contains("不是当前用户这次发的"),
-            "History image labels must name the original sender and readable time: " + label);
-        Check(AiChatPlugin.HistoryImageLabel(new ChatTurn("user", [new TextPart("没有说话者")], 0)).Contains("之前的消息中"), "Unknown senders must still be marked as earlier messages.");
         var untagged = ParsedReply.Parse("哈，这图太真实了！\n\n你这是又在为哪门课临时抱佛脚呀~", 2);
         Check(untagged.Mode == ReplyMode.Chat && untagged.Quote && untagged.Messages.SequenceEqual(["哈，这图太真实了！", "你这是又在为哪门课临时抱佛脚呀~"]),
             "A short untagged reply must be sent as quoted chat messages.");

@@ -272,6 +272,9 @@ public sealed partial class AiChatPlugin
                     ? new TimerTool(_timerScheduler, _config.ToolUse.TimerTool, message) : null;
                 using var memoryTool = convo is not null && _config.ToolUse.Enabled && _config.ToolUse.Memory.Enabled
                     ? new MemoryTool(_memory, _config.ToolUse.Memory, key) : null;
+                // 查归档原文：只要开着归档就一直列出（归档为空时工具自己说明），保证工具定义不随会话状态变化。
+                using var historySearch = convo is not null && _config.ToolUse.Enabled && _config.History.ArchiveCompacted
+                    ? new HistorySearchTool(_conversations, key) : null;
                 // 浏览器等独占 MCP 服务：本次请求第一次调用时取得独占权，请求结束（这个 using 作用域）时归还。
                 var (mcpTools, mcpLeaseOwned) = McpTools($"{key}|{SenderId(message)}", text => ReplyAsync(message, isGroup, text));
                 using var mcpLease = mcpLeaseOwned;
@@ -310,7 +313,7 @@ public sealed partial class AiChatPlugin
                 var mentionUser = conversationSet?.Mention;
                 using var imageTool = _config.ToolUse.Enabled && _config.ToolUse.ImageGen.Enabled
                     ? CreateImageGenerationTool(message, historyImages.Select(item => item.Image).ToArray(), imageCatalog, convo?.Key, downloads) : null;
-                IChatTool[] builtIn = [.. new IChatTool?[] { timer, memoryTool, imageTool, sendFile, createFile, downloadFetch, mentionUser }.OfType<IChatTool>(), .. conversationReads, .. mcpTools];
+                IChatTool[] builtIn = [.. new IChatTool?[] { timer, memoryTool, historySearch, imageTool, sendFile, createFile, downloadFetch, mentionUser }.OfType<IChatTool>(), .. conversationReads, .. mcpTools];
                 var pluginTools = PluginToolsFor(message, proactive, builtIn);
                 var toolImages = parts.OfType<ImagePart>().Concat(historyImages.Select(item => item.Image)).Distinct().Take(8).ToArray();
                 foreach (var tool in pluginTools)
@@ -329,7 +332,7 @@ public sealed partial class AiChatPlugin
                 using var sendMessage = _config.ToolUse.Enabled ? new SendMessageTool((text, _) => ReplyAsync(message, isGroup, text)) : null;
                 IChatTool[] contextual =
                 [
-                    .. new[] { RefusedChatTool.Wrap(sendMessage, proactiveRefusal), RefusedChatTool.Wrap(timer, proactiveRefusal), memoryTool, RefusedChatTool.Wrap(imageTool, proactiveRefusal), downloadFetch, RefusedChatTool.Wrap(sendFile, proactiveRefusal), RefusedChatTool.Wrap(createFile, proactiveRefusal) }.OfType<IChatTool>(),
+                    .. new[] { RefusedChatTool.Wrap(sendMessage, proactiveRefusal), RefusedChatTool.Wrap(timer, proactiveRefusal), memoryTool, historySearch, RefusedChatTool.Wrap(imageTool, proactiveRefusal), downloadFetch, RefusedChatTool.Wrap(sendFile, proactiveRefusal), RefusedChatTool.Wrap(createFile, proactiveRefusal) }.OfType<IChatTool>(),
                     .. conversationReads,
                     .. new[] { RefusedChatTool.Wrap(mentionUser, proactiveRefusal) }.OfType<IChatTool>(),
                     .. mcpTools.Select(tool => RefusedChatTool.Wrap(tool, McpRefusal(message, proactive))!),
@@ -649,6 +652,7 @@ public sealed partial class AiChatPlugin
                         else
                         {
                             await _conversations.AppendTurnsAsync(latest, userTurn, assistantTurn).ConfigureAwait(false);
+                            _activity.Touch(latest.Key, GetModelDisplayId(model), DateTimeOffset.UtcNow);
                             // 回复后的压缩放到后台：总结期间不占会话锁，群里继续 @ 也不用等；完成时只改写一次前缀。
                             if (!attemptedCompaction && NeedsCompaction(latest)) ScheduleBackgroundCompaction(latest.Key, model);
                         }

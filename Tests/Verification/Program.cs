@@ -230,7 +230,8 @@ Check(!System.Text.RegularExpressions.Regex.IsMatch(template, @"\[owner_prompt\]
     "Owner prompt and Tavily are enabled by their text, and folding has a single 400-character default.");
 Check(TomlSerializer.Deserialize<PluginConfig>("[history]\nmax_tokens = 64000\ncompact_keep_tokens = 16000\ncompact_keep_turns = 32\ncompact_chunk_tokens = 24000", options)!
         .History.MaxTokens == 64000, "Configs that still contain removed compaction keys must load.");
-Check(config.History is { MaxTurns: 0, MaxTokens: 128000 } &&
+Check(config.History is { MaxTurns: 0, MaxTokens: 180000, IdleCompactMinutes: 60, IdleCompactTokens: 80000, IdleCompactKeepTokens: 24000,
+        ArchiveCompacted: true, ArchiveRetentionDays: 90 } &&
     config.Resources.RecursiveDepth == 3 && config.Resources.MaxFileExcerptChars == 16000
     && config.Default.SharedPromptSuffix == DefaultSection.DefaultSharedPromptSuffix, "Template defaults must match the config class.");
 Check(!config.History.CompactPrompt.Contains("长期记忆") && DefaultSection.DefaultSharedPromptSuffix.Contains("完整回答"),
@@ -794,6 +795,116 @@ Console.WriteLine("PASS: compaction fallback and retries, token-triggered compac
     Console.WriteLine("PASS: background compaction keeps chats unblocked, writes once, keeps recent turns and respects #clear");
 }
 
+// 闲置压缩：闲置够久且超过阈值的会话在后台压缩，保留更多原文；被压缩的原文进归档，search_history 能查回原话。
+{
+    var root = Path.Combine(Path.GetTempPath(), "aichat-idle-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        var upgraded = new PluginConfig();
+        upgraded.History.CompactPrompt = HistorySection.FixedLengthCompactPrompt;
+        typeof(AiChatPlugin).GetMethod("UpgradeLegacyDefaults", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance)!
+            .Invoke(typeof(AiChatPlugin).GetMethod("UpgradeLegacyDefaults", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance)!.IsStatic ? null : new AiChatPlugin(), [upgraded]);
+        Check(upgraded.History.CompactPrompt == HistorySection.DefaultCompactPrompt && !HistorySection.DefaultCompactPrompt.Contains("800"),
+            "The old fixed 800-character compact prompt must upgrade to the budget-scaled default.");
+
+        var idleConfig = new PluginConfig();
+        idleConfig.History.MaxTurns = 0;
+        idleConfig.ToolUse.Memory.Enabled = false;
+        idleConfig.Models.Add(primary);
+        var idlePlugin = new AiChatPlugin();
+        Set(idlePlugin, "_config", idleConfig);
+        var idleStore = new ConversationStore(root, true);
+        Set(idlePlugin, "_conversations", idleStore);
+        var activityPath = Path.Combine(root, "activity.json");
+        var activity = new ConversationActivity(activityPath);
+        Set(idlePlugin, "_activity", activity);
+        var idleHandler = new StubHandler(_ => Completion("idle summary"));
+        using var idleClient = Client(idleHandler);
+        Set(idlePlugin, "_openAi", idleClient);
+        var now = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+        idlePlugin.IdleClock = () => now;
+        var start = now.AddHours(-3).ToUnixTimeMilliseconds();
+
+        async Task<ConversationKey> SeedIdle(string peer, int pairs)
+        {
+            var key = new ConversationKey("idle", ChatScene.Group, peer, "u");
+            var seed = new ConversationState(key);
+            for (var i = 0; i < pairs * 2; i++)
+                seed.Turns.Add(new ChatTurn(i % 2 == 0 ? "user" : "assistant",
+                    [new TextPart((i % 2 == 0 ? "问题" : "回答") + $"#{i}# " + new string('字', 1000))], start + i * 1000L));
+            await idleStore.RewriteAsync(seed, throwOnFailure: true);
+            return key;
+        }
+        // 60 对约 12 万 Token：超过闲置阈值 8 万，但低于 180K 预算的 75%，普通压缩不会触发。
+        var bigKey = await SeedIdle("big", 60);
+        var smallKey = await SeedIdle("small", 20);
+        var activeKey = await SeedIdle("active", 60);
+        var bigBefore = await idleStore.AcquireAsync(bigKey);
+        Check(!(bool)Invoke(idlePlugin, "NeedsCompaction", bigBefore) && idlePlugin.NeedsIdleCompaction(bigBefore),
+            "A 120K history under a 180K budget needs idle compaction but not regular compaction.");
+        idleStore.Release(bigKey);
+        activity.Touch(bigKey, "primary", now.AddMinutes(-61));
+        activity.Touch(smallKey, "primary", now.AddMinutes(-90));
+        activity.Touch(activeKey, "primary", now.AddMinutes(-10));
+
+        await idlePlugin.RunIdleMaintenanceAsync(CancellationToken.None);
+        var big = await idleStore.AcquireAsync(bigKey);
+        var keptTokens = big.Turns.Sum(turn => turn.Parts.OfType<TextPart>().Sum(part => ShiroBot.AiChatPlugin.Usage.TokenEstimate.Text(part.Text)));
+        Check(big.Summary == "idle summary" && big.Turns.Count is > 16 and < 30 && big.Turns[0].Role == "user" && keptTokens <= 24_000,
+            $"Idle compaction must keep about 24K recent tokens at a turn boundary (kept {big.Turns.Count} turns, {keptTokens} tokens).");
+        var keptCount = big.Turns.Count;
+        idleStore.Release(bigKey);
+        var small = await idleStore.AcquireAsync(smallKey);
+        Check(small.Summary is null && small.Turns.Count == 40, "Conversations under the idle threshold must not be compacted.");
+        idleStore.Release(smallKey);
+        var active = await idleStore.AcquireAsync(activeKey);
+        Check(active.Summary is null && active.Turns.Count == 120, "Recently active conversations must not be compacted.");
+        idleStore.Release(activeKey);
+        Check(activity.Count == 1, "Handled idle conversations leave the activity record; the active one stays.");
+        var firstInput = idleHandler.Requests[0].GetProperty("messages")[1].GetProperty("content").GetString()!;
+        Check(firstInput.Contains("历史摘要总长度控制在 3000 字以内"), "A 180K budget must allow a 3000-character summary.");
+        var requestCount = idleHandler.Requests.Count;
+        await idlePlugin.RunIdleMaintenanceAsync(CancellationToken.None);
+        Check(idleHandler.Requests.Count == requestCount, "Each idle period is compacted at most once.");
+
+        var archived = idleStore.ReadArchive(bigKey);
+        Check(archived.Count == 120 - keptCount && HistorySearchTool.Transcript(archived[0]).StartsWith("问题#0#"),
+            "Compacted turns must be archived in order before being removed from the conversation.");
+        await idleStore.AppendArchiveAsync(bigKey, archived.Take(2).ToList());
+        Check(idleStore.ReadArchive(bigKey).Count == archived.Count, "Archive lines written twice by a retried compaction are read once.");
+
+        var search = new HistorySearchTool(idleStore, bigKey);
+        var hit = await search.ExecuteAsync("{\"query\":\"#2# 问题\"}");
+        Check(hit.Contains("找到 1 条") && hit.Contains("问题#2#") && hit.Contains("↳ 你的回复: 回答#3#"),
+            "All keywords must match and a user message comes with the reply that followed it: " + hit[..Math.Min(200, hit.Length)]);
+        var loose = await search.ExecuteAsync("{\"query\":\"#2# 不存在的词\"}");
+        Check(loose.Contains("任一关键词") && loose.Contains("问题#2#"), "Without an all-keyword match, any-keyword matches are returned with a note.");
+        var firstMinute = DateTimeOffset.FromUnixTimeMilliseconds(start).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        var nextMinute = DateTimeOffset.FromUnixTimeMilliseconds(start + 60_000).ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        var ranged = await search.ExecuteAsync($"{{\"since\":\"{firstMinute}\",\"until\":\"{nextMinute}\",\"limit\":3}}");
+        Check(ranged.Contains("找到 61 条，显示最近 3 条") && ranged.Contains("#60#") && !ranged.Contains("#57#"),
+            "Date ranges are inclusive and the most recent matches are shown in order: " + ranged[..Math.Min(200, ranged.Length)]);
+        Check((await new HistorySearchTool(idleStore, smallKey).ExecuteAsync("{\"query\":\"问题\"}")).Contains("归档是空的")
+            && (await search.ExecuteAsync("{}")).Contains("Provide query"), "Empty archives and empty queries get a clear answer.");
+
+        var oldKey = new ConversationKey("idle", ChatScene.Group, "old", "u");
+        await idleStore.AppendArchiveAsync(oldKey, [
+            new ChatTurn("user", [new TextPart("很久以前")], now.AddDays(-120).ToUnixTimeMilliseconds()),
+            new ChatTurn("user", [new TextPart("最近")], now.AddDays(-1).ToUnixTimeMilliseconds())]);
+        Check(idleStore.PruneArchives(now.AddDays(-90)) == 1 && idleStore.ReadArchive(oldKey).Single().Parts.OfType<TextPart>().Single().Text == "最近",
+            "Archive retention removes only lines older than the cutoff.");
+        idleStore.Clear(bigKey, now);
+        Check(idleStore.ReadArchive(bigKey).Count == 0, "#clear must delete the archive too.");
+
+        activity.Save();
+        Check(new ConversationActivity(activityPath).TakeIdle(now.AddHours(2), TimeSpan.FromMinutes(60)).Single().Key == activeKey,
+            "Activity records survive a restart so idle conversations are still found.");
+    }
+    finally { Directory.Delete(root, recursive: true); }
+    Console.WriteLine("PASS: idle compaction, archived originals, search_history, archive retention and #clear");
+}
+
 // Compaction extracts long-term facts into the memory notebook and refreshes the cached snapshot.
 {
     var root = Path.Combine(Path.GetTempPath(), "aichat-compact-memory-" + Guid.NewGuid().ToString("N"));
@@ -1142,17 +1253,48 @@ await DisabledToolCommandChecks.RunAsync();
         "Images must be appended to the current user message, not sent as an extra trailing message.");
     Check(first.SelectMany(message => message.Segments).Count(segment => segment.Kind == SegmentKind.Image) == 1,
         "By default only current/quoted images are resent.");
+    Check(!imagePolicyPlugin.BuildVisionMessages("stable", history, current, false).Any(message => message.HasImage),
+        "Non-vision fallback must never receive image payloads.");
     imagePolicyConfig.History.ImageMemoryTurns = 12;
     imagePolicyConfig.History.MaxImagesPerRequest = 2;
     var expanded = imagePolicyPlugin.BuildVisionMessages("stable", history, current, true);
     Check(expanded.SelectMany(message => message.Segments).Count(segment => segment.Kind == SegmentKind.Image) == 2,
         "Image memory must obey the request cap.");
-    for (var i = 0; i < first.Count - 1; i++)
-        Check(JsonSerializer.Serialize(first[i]) == JsonSerializer.Serialize(expanded[i]),
-            "Changing or expiring selected images must not change the preceding request bytes.");
+    Check(expanded[^1].HasImage && expanded[^2].HasImage && !expanded[1].HasImage
+        && expanded[1].Segments.Any(segment => segment.Text == ImagePart.NotAttachedPlaceholder),
+        "With image memory on, images stay in their own messages and older ones become placeholders in place.");
     Check(!imagePolicyPlugin.BuildVisionMessages("stable", history, current, false).Any(message => message.HasImage),
-        "Non-vision fallback must never receive image payloads.");
-    Console.WriteLine("PASS: image eviction, bounded tail payload and stable text prefix");
+        "Non-vision fallback must never receive image payloads with image memory on.");
+
+    // 多轮模拟：记忆 1 轮、上限 4 张，8 张图分布在 12 轮里。旧做法每轮都把上一轮的图挪到末尾重发，
+    // 带图的轮次每次都断前缀；现在只在图片总数推过上限时成批前移，断的次数远少于带图轮数。
+    imagePolicyConfig.History.ImageMemoryTurns = 1;
+    imagePolicyConfig.History.MaxImagesPerRequest = 4;
+    var tail = new List<ChatPart> { new TextPart("[会话上下文]") };
+    var simulated = new List<ChatTurn>();
+    List<ChatMessageDescriptor>? previous = null;
+    var breaks = 0;
+    var previousHadImage = false;
+    for (var turnNo = 0; turnNo < 12; turnNo++)
+    {
+        var withImage = turnNo % 3 != 2;
+        var user = new ChatTurn("user", withImage ? [new TextPart($"消息{turnNo}"), image] : [new TextPart($"消息{turnNo}")], turnNo * 10);
+        var sent = imagePolicyPlugin.BuildVisionMessages("stable", simulated, user, true, tail);
+        Check(sent.Sum(message => message.Segments.Count(segment => segment.Kind == SegmentKind.Image)) <= 4, "Inline images must obey the request cap.");
+        Check(!sent[^1].HasImage && sent[^2].HasImage == withImage, "Current images stay in the current message; request-only context carries none.");
+        Check(!previousHadImage || sent[^4].HasImage, "Images from the remembered previous turn must still be sent.");
+        if (previous is not null
+            && !Enumerable.Range(0, previous.Count - 1).All(i => JsonSerializer.Serialize(previous[i]) == JsonSerializer.Serialize(sent[i])))
+            breaks++;
+        previous = sent;
+        previousHadImage = withImage;
+        simulated.Add(user);
+        simulated.Add(new ChatTurn("assistant", [new TextPart($"回复{turnNo}")], turnNo * 10 + 1));
+    }
+    Check(breaks == 2, $"Expired images must leave in batches (expected 2 prefix breaks for 8 images, got {breaks}).");
+    imagePolicyConfig.History.ImageMemoryTurns = 0;
+    imagePolicyConfig.History.MaxImagesPerRequest = 4;
+    Console.WriteLine("PASS: image eviction, inline image memory and batched expiry keep the prefix stable");
     var extras = new List<ChatPart> { new TextPart("[会话上下文: 群=测试群/100000; 用户=张三/123456]") };
     var split = imagePolicyPlugin.BuildVisionMessages("stable", history, current, true, extras);
     Check(split.Count == history.Count + 3 && split[^2].Role == "user" && !split[^2].HasImage

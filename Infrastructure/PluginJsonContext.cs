@@ -14,6 +14,7 @@ namespace ShiroBot.AiChatPlugin;
 [JsonSerializable(typeof(ChatTurn))]
 [JsonSerializable(typeof(DownloadedFile))]
 [JsonSerializable(typeof(ConversationMetadata))]
+[JsonSerializable(typeof(List<ConversationActivity.Entry>))]
 [JsonSerializable(typeof(Dictionary<string, UserSettings>))]
 [JsonSerializable(typeof(List<TimerJob>))]
 [JsonSerializable(typeof(List<TimerDeliveryCount>))]

@@ -87,6 +87,8 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
     private MemoryNotebookStore _memory = null!;
     private UsageStats _usage = null!;
     private Task? _memoryReview;
+    private Task? _idleCompaction;
+    private ConversationActivity _activity = null!;
 
     private string PluginRoot => Path.GetDirectoryName(Context.Config.ConfigPath)
                                  ?? AppContext.BaseDirectory;
@@ -161,6 +163,7 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
         Events.MapPlatform(QEventKinds.GroupNudge, HandleQqNudgeAsync);
         _timerScheduler.Start();
         _memoryReview = Task.Run(() => RunMemoryReviewLoopAsync(_backgroundStop.Token));
+        _idleCompaction = Task.Run(() => RunIdleCompactionLoopAsync(_backgroundStop.Token));
         BotLog.Info("[AiChat] 插件已加载。");
     }
 
@@ -175,6 +178,8 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
         await Task.WhenAll(recalls).ConfigureAwait(false);
         await Task.WhenAll(_backgroundCompactions.Values).ConfigureAwait(false);
         if (_memoryReview is not null) await _memoryReview.ConfigureAwait(false);
+        if (_idleCompaction is not null) await _idleCompaction.ConfigureAwait(false);
+        _activity?.Save();
         if (_timerScheduler is not null) await _timerScheduler.DisposeAsync().ConfigureAwait(false);
         _openAi?.Dispose();
         if (_usage is not null) await _usage.SaveAsync().ConfigureAwait(false);

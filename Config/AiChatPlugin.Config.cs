@@ -62,8 +62,17 @@ public sealed partial class AiChatPlugin
 
         [history]
         # 历史估算 Token 预算：超过 75% 时在回复后并入历史摘要，超过 100% 时在回复前压缩；
-        # 压缩后保留的原文和分块大小都按它推算。不要超过聊天模型的上下文窗口
-        max_tokens = 128000
+        # 压缩后保留的原文、分块大小和摘要长度上限都按它推算。不要超过聊天模型的上下文窗口
+        max_tokens = 180000
+        # 会话闲置多少分钟后，历史超过 idle_compact_tokens 时在后台提前压缩；0 表示关闭
+        idle_compact_minutes = 60
+        idle_compact_tokens = 80000
+        # 闲置压缩后保留的最近原文 Token
+        idle_compact_keep_tokens = 24000
+        # 压缩前把原文追加到会话归档，模型可以用 search_history 查回原话；#clear 时一起删除
+        archive_compacted = true
+        # 归档保留天数；0 表示永久保留
+        archive_retention_days = 90
         # 后续请求中重新发送图片的最近用户轮次数；0 表示只保留文字摘要
         image_memory_turns = 1
         # 群聊被 @ 或 #ai 时附带最近多少条群消息（优先用适配器历史消息接口；仅本次请求，不写入历史）；0 表示不附带
@@ -71,7 +80,7 @@ public sealed partial class AiChatPlugin
         # 生成历史摘要使用的模型；留空使用当前对话的模型
         compact_model = ""
         # 生成历史摘要使用的 system prompt；留空使用内置默认值
-        compact_prompt = "你负责维护聊天机器人在这个会话中的历史摘要。把【已有历史摘要】和【新增对话】合并成更新后的完整摘要，只输出摘要本身，不要回复对话。\n按以下分类用简短条目记录，没有内容的分类省略：\n人物：每个人的称呼和 ID、身份、偏好、提到的个人信息\n事实与约定：已确认的事实、做出的决定、对机器人的要求或设定\n进行中：未完成的话题、待办、答应过的事\n近期话题：最近聊过的主要内容，每项一句话\n保留名字、数字、时间等具体细节，删除寒暄和已经过时的内容。总长度控制在 800 字以内。"
+        compact_prompt = "你负责维护聊天机器人在这个会话中的历史摘要。把【已有历史摘要】和【新增对话】合并成更新后的完整摘要，只输出摘要本身，不要回复对话。\n按以下分类用简短条目记录，没有内容的分类省略：\n人物：每个人的称呼和 ID、身份、偏好、提到的个人信息\n事实与约定：已确认的事实、做出的决定、对机器人的要求或设定\n进行中：未完成的话题、待办、答应过的事\n近期话题：最近聊过的主要内容，每项一句话\n保留名字、数字、时间等具体细节，删除寒暄和已经过时的内容。"
 
         [resources]
         # 单张图片最大字节
@@ -329,7 +338,7 @@ public sealed partial class AiChatPlugin
         if (config.Default.SharedPromptSuffix is DefaultSection.LegacySharedPromptSuffix or DefaultSection.ShortOnlySharedPromptSuffix)
             config.Default.SharedPromptSuffix = DefaultSection.DefaultSharedPromptSuffix;
         if (config.History.CompactPrompt is HistorySection.LegacyCompactPrompt or HistorySection.PreviousCompactPrompt
-            or HistorySection.LongTermMemoryCompactPrompt)
+            or HistorySection.LongTermMemoryCompactPrompt or HistorySection.FixedLengthCompactPrompt)
             config.History.CompactPrompt = HistorySection.DefaultCompactPrompt;
     }
 
@@ -345,6 +354,7 @@ public sealed partial class AiChatPlugin
             _userSettings = new UserSettingsStore(pluginRoot);
             _memory = new MemoryNotebookStore(pluginRoot);
             _usage = new UsageStats(Path.Combine(pluginRoot, "usage-stats.json"));
+            _activity = new ConversationActivity(Path.Combine(pluginRoot, "data", "conversation-activity.json"));
             _skillStore = new SkillStore(Path.Combine(pluginRoot, "data", "skills"));
             // 页面上改了技能后只替换 skill 工具，不重建其他工具，进行中的对话不受影响。
             _skillStore.Changed += () =>
