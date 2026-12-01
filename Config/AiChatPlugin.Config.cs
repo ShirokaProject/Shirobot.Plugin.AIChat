@@ -73,6 +73,9 @@ public sealed partial class AiChatPlugin
         archive_compacted = true
         # 归档保留天数；0 表示永久保留
         archive_retention_days = 90
+        # search_history 一次最多返回的条数和总字数
+        archive_search_max_results = 30
+        archive_search_max_chars = 20000
         # 后续请求中重新发送图片的最近用户轮次数；0 表示只保留文字摘要
         image_memory_turns = 1
         # 群聊被 @ 或 #ai 时附带最近多少条群消息（优先用适配器历史消息接口；仅本次请求，不写入历史）；0 表示不附带

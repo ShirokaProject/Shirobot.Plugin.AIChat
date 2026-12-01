@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -375,34 +376,130 @@ internal sealed class ConversationStore
         }
     }
 
-    /// <summary>读取会话归档，按时间顺序、去掉重复写入的行。归档不存在时返回空列表。</summary>
+    /// <summary>读取整个会话归档（去重、按时间顺序）。只用于测试和小归档；检索请用 <see cref="ScanArchive"/>。</summary>
     public List<ChatTurn> ReadArchive(ConversationKey key)
     {
         var result = new List<ChatTurn>();
-        var path = GetArchiveFile(key);
-        if (!_persist || !File.Exists(path)) return result;
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        try
+        ScanArchive(key, (line, _) =>
         {
-            foreach (var line in File.ReadLines(path, Encoding.UTF8))
-            {
-                if (string.IsNullOrWhiteSpace(line) || !seen.Add(line)) continue;
-                try
-                {
-                    if (PluginJson.Deserialize<ChatTurn>(line, _jsonOptions) is { } turn) result.Add(UpgradeGeneratedImageRecord(turn));
-                }
-                catch (JsonException) { }
-            }
-        }
-        catch (Exception ex)
-        {
-            BotLog.Warning($"[AiChat] 读取会话归档失败 {path}: {ex.Message}");
-        }
+            if (ParseArchiveLine(line) is { } turn) result.Add(turn);
+        });
         result.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
         return result;
     }
 
-    /// <summary>删除所有归档里早于 cutoff 的行；文件变空时删除文件。返回删掉的行数。</summary>
+    /// <summary>
+    /// 按字节逐行扫描会话归档，回调拿到的是缓冲区里的原始 UTF-8 行，只在回调期间有效。
+    /// 不把文件读进内存、也不为每行分配字符串：缓冲区从对象池租用，去重只记每行的 64 位哈希
+    /// （压缩重试会把同一条再追加一次）。返回扫描到的不重复行数；归档不存在时返回 0。
+    /// </summary>
+    public long ScanArchive(ConversationKey key, ArchiveLineVisitor visit, CancellationToken ct = default) =>
+        _persist ? ScanLines(GetArchiveFile(key), visit, dedupe: true, ct) : 0;
+
+    /// <summary>
+    /// 超过这个大小的缓冲区不放回共享池：共享池会把还回去的数组一直留着，一次超长行就会让内存降不回来。
+    /// 这类缓冲区直接分配、用完交给 GC。
+    /// </summary>
+    internal const int MaxPooledBufferBytes = 1024 * 1024;
+
+    internal static byte[] RentBuffer(int minimumLength) =>
+        minimumLength <= MaxPooledBufferBytes ? ArrayPool<byte>.Shared.Rent(minimumLength) : GC.AllocateUninitializedArray<byte>(minimumLength);
+
+    internal static void ReturnBuffer(byte[] buffer)
+    {
+        if (buffer.Length <= MaxPooledBufferBytes) ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    private static long ScanLines(string path, ArchiveLineVisitor visit, bool dedupe, CancellationToken ct)
+    {
+        if (!File.Exists(path)) return 0;
+        var buffer = RentBuffer(64 * 1024);
+        var seen = dedupe ? new HashSet<ulong>() : null;
+        long count = 0;
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 1, FileOptions.SequentialScan);
+            int start = 0, end = 0;
+            while (true)
+            {
+                var newline = buffer.AsSpan(start, end - start).IndexOf((byte)'\n');
+                if (newline >= 0)
+                {
+                    Emit(buffer.AsSpan(start, newline));
+                    start += newline + 1;
+                    continue;
+                }
+                ct.ThrowIfCancellationRequested();
+                if (start > 0)
+                {
+                    Buffer.BlockCopy(buffer, start, buffer, 0, end - start);
+                    end -= start;
+                    start = 0;
+                }
+                if (end == buffer.Length)
+                {
+                    // 一行比缓冲区还长（很少见，例如很长的文件摘录）：换一个更大的缓冲区。
+                    var larger = RentBuffer(buffer.Length * 2);
+                    Buffer.BlockCopy(buffer, 0, larger, 0, end);
+                    ReturnBuffer(buffer);
+                    buffer = larger;
+                }
+                var read = stream.Read(buffer, end, buffer.Length - end);
+                if (read == 0)
+                {
+                    if (end > start) Emit(buffer.AsSpan(start, end - start));
+                    break;
+                }
+                end += read;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            BotLog.Warning($"[AiChat] 读取会话归档失败 {Path.GetFileName(path)}: {ex.Message}");
+        }
+        finally
+        {
+            ReturnBuffer(buffer);
+        }
+        return count;
+
+        void Emit(ReadOnlySpan<byte> line)
+        {
+            if (line.EndsWith((byte)'\r')) line = line[..^1];
+            if (line.Trim((byte)' ').IsEmpty) return;
+            if (seen is not null && !seen.Add(LineHash(line))) return;
+            visit(line, count++);
+        }
+    }
+
+    /// <summary>解析一行归档（UTF-8）；损坏的行返回 null。</summary>
+    public ChatTurn? ParseArchiveLine(ReadOnlySpan<byte> line)
+    {
+        try { return JsonSerializer.Deserialize<ChatTurn>(line, _jsonOptions) is { } turn ? UpgradeGeneratedImageRecord(turn) : null; }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>文字在归档行里的写法（与落盘相同的 JSON 转义，例如中文写成 \uXXXX），用来在解析前粗筛。</summary>
+    public string EscapeForArchive(string text) => PluginJson.Serialize(text, _jsonOptions)[1..^1];
+
+    private static ReadOnlySpan<byte> TimestampMarker => "\"Timestamp\":"u8;
+
+    /// <summary>不解析整行，直接取出 "Timestamp" 的值；取不到时返回 null。</summary>
+    public static long? ArchiveLineTimestamp(ReadOnlySpan<byte> line)
+    {
+        var index = line.LastIndexOf(TimestampMarker);
+        if (index < 0) return null;
+        var digits = line[(index + TimestampMarker.Length)..];
+        var length = digits.IndexOfAnyExceptInRange((byte)'0', (byte)'9');
+        if (length < 0) length = digits.Length;
+        return System.Buffers.Text.Utf8Parser.TryParse(digits[..length], out long value, out _) ? value : null;
+    }
+
+    /// <summary>
+    /// 删除所有归档里早于 cutoff 的行；文件变空时删除文件。返回删掉的行数。
+    /// 归档按时间追加，开头那行不早于 cutoff 时整个文件跳过；需要清理时逐行复制到临时文件，不整个读进内存。
+    /// </summary>
     public int PruneArchives(DateTimeOffset cutoff)
     {
         if (!_persist || !Directory.Exists(_conversationsDir)) return 0;
@@ -410,28 +507,74 @@ internal sealed class ConversationStore
         var cutoffMs = cutoff.ToUnixTimeMilliseconds();
         foreach (var path in Directory.EnumerateFiles(_conversationsDir, "*" + ArchiveSuffix))
         {
+            var temporary = path + ".tmp";
             try
             {
-                var lines = File.ReadAllLines(path, Encoding.UTF8);
-                var kept = lines.Where(line =>
+                if (FirstLineTimestamp(path) is not { } first || first >= cutoffMs) continue;
+                var fileRemoved = 0;
+                var kept = 0;
+                using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
-                    if (string.IsNullOrWhiteSpace(line)) return false;
-                    try { return PluginJson.Deserialize<ChatTurn>(line, _jsonOptions) is not { } turn || turn.Timestamp >= cutoffMs; }
-                    catch (JsonException) { return true; }
-                }).ToArray();
-                if (kept.Length == lines.Length) continue;
-                removed += lines.Length - kept.Length;
-                if (kept.Length == 0) { File.Delete(path); continue; }
-                var temporary = path + ".tmp";
-                File.WriteAllLines(temporary, kept, new UTF8Encoding(false));
-                File.Move(temporary, path, overwrite: true);
+                    ScanLines(path, (line, _) =>
+                    {
+                        if (ArchiveLineTimestamp(line) is { } at && at < cutoffMs)
+                        {
+                            fileRemoved++;
+                            return;
+                        }
+                        output.Write(line);
+                        output.WriteByte((byte)'\n');
+                        kept++;
+                    }, dedupe: false, CancellationToken.None);
+                }
+                removed += fileRemoved;
+                if (fileRemoved == 0) File.Delete(temporary);
+                else if (kept == 0)
+                {
+                    File.Delete(temporary);
+                    File.Delete(path);
+                }
+                else File.Move(temporary, path, overwrite: true);
             }
             catch (Exception ex)
             {
                 BotLog.Warning($"[AiChat] 清理会话归档失败 {Path.GetFileName(path)}: {ex.Message}");
+                try { if (File.Exists(temporary)) File.Delete(temporary); } catch (IOException) { }
             }
         }
         return removed;
+    }
+
+    private static long? FirstLineTimestamp(string path)
+    {
+        long? first = null;
+        var found = false;
+        // 只需要第一条非空行；回调里记下后让扫描尽快结束。
+        using var stop = new CancellationTokenSource();
+        try
+        {
+            ScanLines(path, (line, _) =>
+            {
+                if (found) return;
+                found = true;
+                first = ArchiveLineTimestamp(line);
+                stop.Cancel();
+            }, dedupe: false, stop.Token);
+        }
+        catch (OperationCanceledException) { }
+        return first;
+    }
+
+    /// <summary>FNV-1a 64 位，只用于归档行去重。</summary>
+    private static ulong LineHash(ReadOnlySpan<byte> line)
+    {
+        var hash = 14695981039346656037UL;
+        foreach (var value in line)
+        {
+            hash ^= value;
+            hash *= 1099511628211UL;
+        }
+        return hash;
     }
 
     private const string ArchiveSuffix = ".archive.jsonl";
@@ -445,6 +588,9 @@ internal sealed class ConversationStore
     private string GetMetadataFile(ConversationKey key)
         => Path.Combine(_conversationsDir, key.ToFileSafeString() + ".meta.json");
 }
+
+/// <summary>归档扫描回调：line 是缓冲区里的一行原始 UTF-8，只在回调期间有效；index 是不重复行的序号。</summary>
+internal delegate void ArchiveLineVisitor(ReadOnlySpan<byte> line, long index);
 
 /// <summary>
 /// 会话元数据，持久化共享设置。

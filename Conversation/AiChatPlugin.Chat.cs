@@ -274,7 +274,7 @@ public sealed partial class AiChatPlugin
                     ? new MemoryTool(_memory, _config.ToolUse.Memory, key) : null;
                 // 查归档原文：只要开着归档就一直列出（归档为空时工具自己说明），保证工具定义不随会话状态变化。
                 using var historySearch = convo is not null && _config.ToolUse.Enabled && _config.History.ArchiveCompacted
-                    ? new HistorySearchTool(_conversations, key) : null;
+                    ? new HistorySearchTool(_conversations, key, _config.History.ArchiveSearchMaxResults, _config.History.ArchiveSearchMaxChars) : null;
                 // 浏览器等独占 MCP 服务：本次请求第一次调用时取得独占权，请求结束（这个 using 作用域）时归还。
                 var (mcpTools, mcpLeaseOwned) = McpTools($"{key}|{SenderId(message)}", text => ReplyAsync(message, isGroup, text));
                 using var mcpLease = mcpLeaseOwned;

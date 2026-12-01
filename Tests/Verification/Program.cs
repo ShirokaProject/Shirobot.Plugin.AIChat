@@ -888,12 +888,138 @@ Console.WriteLine("PASS: compaction fallback and retries, token-triggered compac
         Check((await new HistorySearchTool(idleStore, smallKey).ExecuteAsync("{\"query\":\"问题\"}")).Contains("归档是空的")
             && (await search.ExecuteAsync("{}")).Contains("Provide query"), "Empty archives and empty queries get a clear answer.");
 
+        var capped = await new HistorySearchTool(idleStore, bigKey, maxResults: 5).ExecuteAsync("{\"query\":\"问题\"}");
+        Check(capped.Contains("显示最近 5 条") && capped.Contains("问题#") , "The configured result count is the default and the cap.");
+        var shortOutput = await new HistorySearchTool(idleStore, bigKey, maxResults: 50, maxChars: 2000).ExecuteAsync("{\"query\":\"问题\"}");
+        Check(shortOutput.Length < 2200 && shortOutput.Contains("结果过长"), "The configured character cap bounds the output.");
+
+        // 大归档：逐行粗筛，中文（落盘为 \uXXXX）、英文大小写和需要转义的字符都能命中，结果只取最近的几条。
+        var largeKey = new ConversationKey("idle", ChatScene.Group, "large", "u");
+        var largeTurns = new List<ChatTurn>();
+        for (var i = 0; i < 20_000; i++)
+            largeTurns.Add(new ChatTurn(i % 2 == 0 ? "user" : "assistant",
+                [new TextPart(i == 12_346 ? "Deploy <v2> 部署完成 marker" : $"普通消息 {i} " + new string('字', 300))], start + i * 1000L));
+        await idleStore.AppendArchiveAsync(largeKey, largeTurns);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var found = await new HistorySearchTool(idleStore, largeKey).ExecuteAsync("{\"query\":\"deploy <V2> 部署\"}");
+        watch.Stop();
+        Check(found.Contains("找到 1 条") && found.Contains("Deploy <v2> 部署完成"),
+            "Escaped CJK, case-insensitive ASCII and JSON-escaped characters must all match: " + found[..Math.Min(200, found.Length)]);
+        Check(watch.Elapsed < TimeSpan.FromSeconds(5), $"Searching a 20K-line archive must stay fast ({watch.ElapsedMilliseconds} ms).");
+        // 防止退化：在原始字节上粗筛时，查询的分配量与归档大小无关（逐行转字符串会分配约 2 倍文件大小）。
+        var largeFile = new FileInfo(Path.Combine(root, "data", "conversations", largeKey.ToFileSafeString() + ".archive.jsonl")).Length;
+        var largeTool = new HistorySearchTool(idleStore, largeKey);
+        largeTool.Search(["部署完成"], null, null, 30);
+        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        var rare = largeTool.Search(["部署完成"], null, null, 30);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+        Check(rare.Total == 1 && allocated < Math.Min(4L << 20, largeFile / 8),
+            $"A rare-keyword search over a {largeFile >> 20} MB archive must allocate under 4 MB (allocated {allocated >> 10} KB).");
+        // 内存要能回落：查询结束、完整 GC 后不留任何东西；超长行用到的大缓冲区不进共享池（共享池会一直留着）。
+        static long Survivors(Action action)
+        {
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            var before = GC.GetTotalMemory(true);
+            action();
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            return GC.GetTotalMemory(true) - before;
+        }
+        var survived = Survivors(() => largeTool.Search(["普通消息"], null, null, 30));
+        Check(survived < 1L << 20, $"After a search and a full GC nothing may stay alive (survived {survived >> 10} KB).");
+        var hugeKey = new ConversationKey("idle", ChatScene.Group, "huge", "u");
+        await idleStore.AppendArchiveAsync(hugeKey, [new ChatTurn("user", [new TextPart(new string('长', 3_000_000))], start)]);
+        var hugeTool = new HistorySearchTool(idleStore, hugeKey);
+        // 不预热：这么大的缓冲区之前从没借过，若这次被放进共享池，就会算进存活量。
+        var hugeSurvived = Survivors(() => hugeTool.Search(["zzzz"], null, null, 30));
+        Check(hugeSurvived < 2L << 20,
+            $"Buffers grown for an 18 MB line must not stay in the shared pool after the search (survived {hugeSurvived >> 10} KB).");
+        var latest = await new HistorySearchTool(idleStore, largeKey, maxResults: 3).ExecuteAsync("{\"query\":\"普通消息\"}");
+        Check(latest.Contains("找到 19999 条，显示最近 3 条") && latest.Contains("普通消息 19999") && !latest.Contains("普通消息 19996 "),
+            "Only the most recent matches are kept while streaming.");
+
+        // 对照测试：流式字节检索与“整个读进来、逐条解析”的结果必须完全一致。
+        {
+            var diffKey = new ConversationKey("idle", ChatScene.Group, "diff", "u");
+            var diffTurns = new List<ChatTurn>();
+            string[] samples =
+            [
+                "Deploy 新版本 <v2> 已上线", "DEPLOY 回滚了", "deploy 再次部署", "引号 \"quoted\" 和反斜杠 C:\\path", "表情 😀 很开心",
+                "Österreich 和 österreich", "时间 a:b 格式", "[x] 方括号", "纯中文 部署 完成", "数字 12345 和 v2", "混合 Deploy部署"
+            ];
+            for (var i = 0; i < 400; i++)
+            {
+                ChatPart[] parts = (i % 13) switch
+                {
+                    0 => [new TextPart(samples[i % samples.Length]), new ImagePart("/tmp/aichat-diff.png", "image/png", 3)],
+                    1 => [new FileTextPart("报告.txt", 10, "文件内容 deploy 部署 " + i, false)],
+                    2 => [new FileMetaPart("数据.bin", 20, null)],
+                    3 => [new TextPart(ToolCallRecord.Prefix + "web_search（部署）→ deploy]"), new TextPart("查到了 " + samples[i % samples.Length])],
+                    4 => [new TextPart(new string('长', 70_000) + " 超长行 deploy")],
+                    _ => [new TextPart(samples[i % samples.Length] + " #" + i)]
+                };
+                diffTurns.Add(new ChatTurn(i % 2 == 0 ? "user" : "assistant", parts, start + i * 60_000L));
+            }
+            await idleStore.AppendArchiveAsync(diffKey, diffTurns);
+            await idleStore.AppendArchiveAsync(diffKey, diffTurns.Skip(100).Take(30).ToList());
+            var diffPath = Path.Combine(root, "data", "conversations", diffKey.ToFileSafeString() + ".archive.jsonl");
+            File.AppendAllText(diffPath, "\n   \nnot json at all\r\n");
+            await idleStore.AppendArchiveAsync(diffKey, [new ChatTurn("user", [new TextPart("最后 一条 Deploy")], start + 500 * 60_000L)]);
+
+            // 参考实现：按文本行读取、去重、逐条解析、排序后筛选（与最初的实现相同）。
+            var reference = File.ReadAllLines(diffPath).Select(line => line.TrimEnd('\r')).Where(line => !string.IsNullOrWhiteSpace(line)).Distinct()
+                .Select(line => idleStore.ParseArchiveLine(System.Text.Encoding.UTF8.GetBytes(line))).OfType<ChatTurn>()
+                .OrderBy(turn => turn.Timestamp).ToList();
+            string Describe(IEnumerable<(ChatTurn Turn, string Text, string? Reply)> items) =>
+                string.Join("\n", items.Select(item => $"{item.Turn.Timestamp}|{item.Turn.Role}|{item.Text}|{item.Reply}"));
+            (long Total, bool Any, string Picked) Expected(string[] words, DateTimeOffset? from, DateTimeOffset? to, int limit)
+            {
+                var inRange = reference.Select((turn, index) => (Turn: turn, Index: index, Text: HistorySearchTool.Transcript(turn)))
+                    .Where(item => item.Text.Length > 0
+                        && (from is null || item.Turn.Timestamp >= from.Value.ToUnixTimeMilliseconds())
+                        && (to is null || item.Turn.Timestamp <= to.Value.ToUnixTimeMilliseconds())).ToList();
+                var matches = inRange.Where(item => words.All(word => item.Text.Contains(word, StringComparison.OrdinalIgnoreCase))).ToList();
+                var anyKeyword = false;
+                if (matches.Count == 0 && words.Length > 1)
+                {
+                    matches = inRange.Where(item => words.Any(word => item.Text.Contains(word, StringComparison.OrdinalIgnoreCase))).ToList();
+                    anyKeyword = matches.Count > 0;
+                }
+                string? ReplyOf(int index) => reference[index].Role == "user" && index + 1 < reference.Count && reference[index + 1].Role == "assistant"
+                    && HistorySearchTool.Transcript(reference[index + 1]) is { Length: > 0 } reply ? reply : null;
+                return (matches.Count, anyKeyword, Describe(matches.TakeLast(limit).Select(item => (item.Turn, item.Text, ReplyOf(item.Index)))));
+            }
+            var diffTool = new HistorySearchTool(idleStore, diffKey);
+            var queries = new (string Query, DateTimeOffset? From, DateTimeOffset? To, int Limit)[]
+            {
+                ("deploy", null, null, 30), ("DEPLOY", null, null, 5), ("Deploy 部署", null, null, 30), ("<v2>", null, null, 30),
+                ("\"quoted\"", null, null, 30), ("C:\\path", null, null, 30), ("😀", null, null, 30), ("österreich", null, null, 30),
+                ("ÖSTERREICH", null, null, 30), ("a:b", null, null, 30), ("[x]", null, null, 30), ("图片", null, null, 30),
+                ("[图片]", null, null, 30), ("文件", null, null, 30), ("报告.txt", null, null, 30), ("数据.bin", null, null, 30),
+                ("web_search", null, null, 30), ("查到了 不存在", null, null, 30), ("不存在 也不存在", null, null, 30), ("超长行", null, null, 3),
+                ("v2 12345", null, null, 30), ("", DateTimeOffset.FromUnixTimeMilliseconds(start + 100 * 60_000L), DateTimeOffset.FromUnixTimeMilliseconds(start + 130 * 60_000L), 30),
+                ("deploy", DateTimeOffset.FromUnixTimeMilliseconds(start + 200 * 60_000L), null, 7), ("最后", null, null, 1), ("部署", null, DateTimeOffset.FromUnixTimeMilliseconds(start + 50 * 60_000L), 30)
+            };
+            foreach (var (query, from, to, limit) in queries)
+            {
+                var words = HistorySearchTool.SplitKeywords(query);
+                var actual = diffTool.Search(words, from, to, limit);
+                var expected = Expected(words, from, to, limit);
+                var actualPicked = Describe(actual.Picked.Select(hit => (hit.Turn, hit.Text, hit.Reply)));
+                Check(actual.Total == expected.Total && actual.AnyKeyword == expected.Any && actualPicked == expected.Picked,
+                    $"Streaming search must match the full-parse reference for \"{query}\" (got {actual.Total}, expected {expected.Total}).");
+            }
+            Check(diffTool.Search(["deploy"], null, null, 30).Total > 0 && diffTool.Search(["图片"], null, null, 30).Total > 0
+                && diffTool.Search(["österreich"], null, null, 30).Total > 0, "The differential queries must actually find something.");
+        }
+
         var oldKey = new ConversationKey("idle", ChatScene.Group, "old", "u");
         await idleStore.AppendArchiveAsync(oldKey, [
             new ChatTurn("user", [new TextPart("很久以前")], now.AddDays(-120).ToUnixTimeMilliseconds()),
             new ChatTurn("user", [new TextPart("最近")], now.AddDays(-1).ToUnixTimeMilliseconds())]);
-        Check(idleStore.PruneArchives(now.AddDays(-90)) == 1 && idleStore.ReadArchive(oldKey).Single().Parts.OfType<TextPart>().Single().Text == "最近",
-            "Archive retention removes only lines older than the cutoff.");
+        var largeBefore = idleStore.ReadArchive(largeKey).Count;
+        Check(idleStore.PruneArchives(now.AddDays(-90)) == 1 && idleStore.ReadArchive(oldKey).Single().Parts.OfType<TextPart>().Single().Text == "最近"
+            && idleStore.ReadArchive(largeKey).Count == largeBefore,
+            "Archive retention removes only lines older than the cutoff and skips archives that start after it.");
         idleStore.Clear(bigKey, now);
         Check(idleStore.ReadArchive(bigKey).Count == 0, "#clear must delete the archive too.");
 

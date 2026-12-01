@@ -138,6 +138,12 @@ public sealed class HistorySection
     [ConfigField("归档原文保留的天数，超过的每天清理一次；0 表示永久保留。", Label = "归档保留天数", Min = 0)]
     public int ArchiveRetentionDays { get; set; } = 90;
 
+    [ConfigField("search_history 一次最多返回多少条原文；模型不指定条数时也按这个值。", Label = "归档检索最多条数", Min = 1, Max = 200)]
+    public int ArchiveSearchMaxResults { get; set; } = 30;
+
+    [ConfigField("search_history 一次返回结果的总字数上限，超出的条目省略；结果在本轮请求末尾，不影响前缀缓存。", Label = "归档检索字数上限", Min = 2000, Max = 200000)]
+    public int ArchiveSearchMaxChars { get; set; } = 20000;
+
     /// <summary>后续请求至少保留原图的最近用户轮次数。0 表示只发送本条消息的图片。</summary>
     [ConfigField("后续请求至少保留最近多少轮用户消息的原图；0 只发本条消息的图片。大于 0 时图片留在原消息位置，更早的图片在总数超过上限时成批移除，前缀缓存不会每轮都断。", Label = "图片记忆轮数", Min = 0)]
     public int ImageMemoryTurns { get; set; } = 0;
