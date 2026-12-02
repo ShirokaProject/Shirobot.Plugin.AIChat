@@ -35,7 +35,7 @@ jobs:
         run: |
           dotnet build Tests/Verification/Verification.csproj -c Release -p:ShiroBotPluginPackagingEnabled=false -p:ShiroBotDevelopmentHostEnabled=false
           dotnet Tests/Verification/bin/Release/net11.0/ShiroBot.AiChatPlugin.Verification.dll
-          for suite in provider-models conversation-tools proactive-judge upstream-completion reply-modes group-context skills-concurrency reference-image image-retry image-command downloads http-methods image-api; do
+          for suite in provider-models conversation-tools proactive-judge upstream-completion reply-modes group-context skills-concurrency reference-image image-retry image-command downloads http-methods image-api nudge-reply; do
             dotnet Tests/Verification/bin/Release/net11.0/ShiroBot.AiChatPlugin.Verification.dll "--${suite}-offline"
           done
 

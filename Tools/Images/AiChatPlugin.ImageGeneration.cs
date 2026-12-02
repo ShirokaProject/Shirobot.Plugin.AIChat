@@ -267,7 +267,8 @@ public sealed partial class AiChatPlugin
     private async Task<Func<Task>?> ShowImageGenerationProgressAsync(MessageEvent message, CancellationToken ct)
     {
         // 依次尝试通用表情回应、QQ 系统表情，都不行再发一条等待消息；前一种失败不影响后一种。
-        var service = Context.GetAdapterExtension<IMessageReactionService>();
+        // 戳一戳触发的生图没有可回应的原消息，直接发等待消息。
+        var service = IsNudgeMessage(message) ? null : Context.GetAdapterExtension<IMessageReactionService>();
         if (service is not null && message.InstanceId is { Length: > 0 } id &&
             !_unicodeReactionRejected.ContainsKey(message.Platform) &&
             service.GetReactionCapabilities(message.Channel).HasFlag(ReactionCapabilities.Unicode))
@@ -281,7 +282,7 @@ public sealed partial class AiChatPlugin
                 return async () => { using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     await service.SetReactionAsync(reference, emoji, false, stop.Token).ConfigureAwait(false); };
         }
-        if (!message.IsDirect && message.Platform.Equals("qq", StringComparison.OrdinalIgnoreCase) &&
+        if (!message.IsDirect && !IsNudgeMessage(message) && message.Platform.Equals("qq", StringComparison.OrdinalIgnoreCase) &&
             Context.GetAdapterExtension<IQGroupApi>() is { } qq &&
             await TryReactAsync("QQ 表情回应", token => qq.SendMessageReactionAsync(message.Channel.Id, message.MessageId, "66", true, token), ct).ConfigureAwait(false))
             return async () => { using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));

@@ -64,7 +64,9 @@ public sealed partial class AiChatPlugin
         if (count <= 0) return "";
         try
         {
-            var history = await Context.Message.GetHistoryMessagesAsync(message.Channel, message.MessageId, count + 1, ct).ConfigureAwait(false);
+            // 戳一戳没有真实消息 ID，取最新的记录，再按时间截到戳的那一刻。
+            var history = await Context.Message.GetHistoryMessagesAsync(message.Channel,
+                IsNudgeMessage(message) ? null! : message.MessageId, count + 1, ct).ConfigureAwait(false);
             // 不同适配器对 beforeMessageId 是否包含自身、返回顺序不一致，统一过滤并按时间排序。
             var lines = history
                 .Where(m => m.MessageId != message.MessageId && (message.Timestamp == default || m.Timestamp <= message.Timestamp))

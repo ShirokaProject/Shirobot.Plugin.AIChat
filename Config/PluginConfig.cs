@@ -200,7 +200,7 @@ public sealed class BehaviourSection
     [ConfigField("开启后私聊普通消息无需 #ai 即可触发 AI 回复，仍检查使用权限。以 # 或 / 开头的命令不自动回复。", Label = "私聊直接回复")]
     public bool AutoReplyDirectMessages { get; set; }
 
-    [ConfigField("开启后，别人戳机器人时会在原 QQ 群聊或私聊回一句。需要适配器上报戳一戳事件。", Label = "被戳一戳时回复")]
+    [ConfigField("开启后，别人戳机器人时会把这次戳一戳当作对方的一条消息，结合当前会话历史和群聊上下文回应，并写入历史；同一个人 10 秒内连续戳只回应一次。需要适配器上报戳一戳事件。", Label = "被戳一戳时回复")]
     public bool ReplyToNudge { get; set; }
 
     [ConfigField("收到原消息撤回事件且尚未开始回复时，取消资源处理、排队、模型和工具请求，不再重试或调用备用模型，也不保存这轮历史。已开始流式回复后不取消。需要适配器上报撤回事件。", Label = "撤回时取消请求")]
@@ -299,7 +299,7 @@ public sealed class ToolUseSection
     public int MaxParallelCalls { get; set; } = 4;
     [ConfigField("OpenAI 兼容生图接口，支持 AI 工具和 #imagegen。", Label = "图片生成")]
     public ImageGenerationSection ImageGen { get; set; } = new();
-    [ConfigField("允许模型获取用户头像、按消息 ID 重读原消息及图片，并在当前群中真正 @ 用户；所有工具共用全局轮数限制。", Label = "会话查询与 @ 工具")]
+    [ConfigField("允许模型获取用户头像、按消息 ID 重读原消息及图片，在当前群中真正 @ 用户，在 QQ 上戳一戳用户（每轮最多 2 次），以及给群消息贴表情（每轮最多 3 个）；所有工具共用全局轮数限制。", Label = "会话查询、@、戳一戳与贴表情工具")]
     public bool ConversationTools { get; set; } = true;
 
     [ConfigField("独立配置 Tavily 搜索工具。", Label = "Tavily 网络搜索")]

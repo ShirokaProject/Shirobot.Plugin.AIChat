@@ -156,7 +156,7 @@ public sealed partial class AiChatPlugin
 
         // A common mobile flow sends the image first and the save request in a second message.
         // Explicit quotes remain authoritative; never substitute another image when a quote fails.
-        if (proactive is null && !parts.OfType<ImagePart>().Any() && message.GetQuote() is null &&
+        if (proactive is null && !IsNudgeMessage(message) && !parts.OfType<ImagePart>().Any() && message.GetQuote() is null &&
             IsImageSaveRequest(message.GetPlainText()))
         {
             try
@@ -311,9 +311,11 @@ public sealed partial class AiChatPlugin
                     ? new ConversationToolSet(Context, message, downloads, _fetcher.DownloadImageAsync, m => FormatGroupLine(m, selfName)) : null;
                 var conversationReads = conversationSet is null ? Array.Empty<IChatTool>() : new[] { conversationSet.Avatar, conversationSet.Message };
                 var mentionUser = conversationSet?.Mention;
+                using var pokeUser = conversationSet?.Poke;
+                using var reactMessage = conversationSet?.React;
                 using var imageTool = _config.ToolUse.Enabled && _config.ToolUse.ImageGen.Enabled
                     ? CreateImageGenerationTool(message, historyImages.Select(item => item.Image).ToArray(), imageCatalog, convo?.Key, downloads) : null;
-                IChatTool[] builtIn = [.. new IChatTool?[] { timer, memoryTool, historySearch, imageTool, sendFile, createFile, downloadFetch, mentionUser }.OfType<IChatTool>(), .. conversationReads, .. mcpTools];
+                IChatTool[] builtIn = [.. new IChatTool?[] { timer, memoryTool, historySearch, imageTool, sendFile, createFile, downloadFetch, mentionUser, pokeUser, reactMessage }.OfType<IChatTool>(), .. conversationReads, .. mcpTools];
                 var pluginTools = PluginToolsFor(message, proactive, builtIn);
                 var toolImages = parts.OfType<ImagePart>().Concat(historyImages.Select(item => item.Image)).Distinct().Take(8).ToArray();
                 foreach (var tool in pluginTools)
@@ -334,7 +336,7 @@ public sealed partial class AiChatPlugin
                 [
                     .. new[] { RefusedChatTool.Wrap(sendMessage, proactiveRefusal), RefusedChatTool.Wrap(timer, proactiveRefusal), memoryTool, historySearch, RefusedChatTool.Wrap(imageTool, proactiveRefusal), downloadFetch, RefusedChatTool.Wrap(sendFile, proactiveRefusal), RefusedChatTool.Wrap(createFile, proactiveRefusal) }.OfType<IChatTool>(),
                     .. conversationReads,
-                    .. new[] { RefusedChatTool.Wrap(mentionUser, proactiveRefusal) }.OfType<IChatTool>(),
+                    .. new[] { RefusedChatTool.Wrap(mentionUser, proactiveRefusal), RefusedChatTool.Wrap(pokeUser, proactiveRefusal), RefusedChatTool.Wrap(reactMessage, proactiveRefusal) }.OfType<IChatTool>(),
                     .. mcpTools.Select(tool => RefusedChatTool.Wrap(tool, McpRefusal(message, proactive))!),
                     .. pluginTools.Select(tool => RefusedChatTool.Wrap(tool, pluginRefusal)!)
                 ];
@@ -357,6 +359,8 @@ public sealed partial class AiChatPlugin
 
                 systemPrompt = ApplyOwnerPrompt(systemPrompt);
                 if (conversationReads.Length > 0) systemPrompt += "\n" + conversationReads[0].SystemPrompt;
+                if (pokeUser is not null) systemPrompt += "\n" + pokeUser.SystemPrompt;
+                if (reactMessage is not null) systemPrompt += "\n" + reactMessage.SystemPrompt;
                 if (sendFile is not null) systemPrompt += "\n" + sendFile.SystemPrompt;
                 if (imageTool is not null) systemPrompt += "\n" + imageTool.SystemPrompt;
                 if (timer is not null) systemPrompt += "\n" + timer.SystemPrompt;
@@ -575,11 +579,13 @@ public sealed partial class AiChatPlugin
                 // 插件工具要求的后续动作（例如发表情）在文字回复之后执行；模型没写文字时只执行后续动作，
                 // 并由它负责 @/引用。
                 var followUps = pluginTools.SelectMany(tool => tool.FollowUps).ToList();
-                var textless = followUps.Count > 0 && string.IsNullOrWhiteSpace(replyModes
+                // 只贴了表情或戳了人、没写文字时，这些动作本身就是回应，不发空消息。
+                var textless = (followUps.Count > 0 || conversationSet?.Acted == true) && string.IsNullOrWhiteSpace(replyModes
                     ? ParsedReply.Parse(assistantText, _config.Behaviour.ChatMaxMessages, forceChat).Text
                     : assistantText);
                 if (textless)
                 {
+                    if (followUps.Count == 0) BotLog.Info("[AiChat] 本轮只贴表情/戳一戳，不发文字。");
                     // 流式回复没有可发的文字，收起已开始的流再交给后续动作。
                     await delivery.AbandonStreamAsync().ConfigureAwait(false);
                     var history = await RunFollowUpsAsync(followUps, message, proactive, textSent: false, ct).ConfigureAwait(false);

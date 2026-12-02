@@ -1,16 +1,60 @@
+using System.Net;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using ShiroBot.AiChatPlugin;
 using ShiroBot.AiChatPlugin.Config;
 using ShiroBot.AiChatPlugin.OpenAi;
 using ShiroBot.Model.QQ;
+using ShiroBot.SDK.Abstractions;
 using ShiroBot.SDK.Config;
-using ShiroBot.SDK.Dashboard;
 using ShiroBot.SDK.Models;
 using ShiroBot.SDK.Plugin;
 
+/// <summary>
+/// 戳一戳按对方发来的一条消息走正常聊天流程：带上会话历史、可以调用 poke_user 戳回去、回复写进历史，
+/// 不引用并不存在的原消息；同一个人连续戳只回应一次。
+/// </summary>
 internal static class NudgeReplyChecks
 {
+    private static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
+    private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Instance;
+
+    private sealed class Upstream : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = [];
+        public Func<int, string, object> Reply { get; set; } = (_, _) => Text("好的");
+
+        public static object Text(string text) => new { role = "assistant", content = text };
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            // 请求体里的中文是 \uXXXX 转义，解开后再按原文匹配。
+            var body = System.Text.RegularExpressions.Regex.Unescape(await request.Content!.ReadAsStringAsync(ct));
+            Requests.Add(body);
+            var message = Reply(Requests.Count - 1, body);
+            var response = JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, message, finish_reason = "stop" } },
+                usage = new { prompt_tokens = 10, completion_tokens = 1 }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response, Encoding.UTF8, "application/json") };
+        }
+    }
+
+    private static object? Default(Type type)
+    {
+        if (type == typeof(void)) return null;
+        if (type == typeof(Task)) return Task.CompletedTask;
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Task<>))
+        {
+            var result = type.GetGenericArguments()[0];
+            return typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(result)
+                .Invoke(null, [result.IsValueType ? Activator.CreateInstance(result) : null]);
+        }
+        return type.IsValueType ? Activator.CreateInstance(type) : null;
+    }
+
     private static T Proxy<T>(Func<MethodInfo, object?[]?, object?> call) where T : class
     {
         var proxy = DispatchProxy.Create<T, TestProxy>();
@@ -20,94 +64,159 @@ internal static class NudgeReplyChecks
 
     public static async Task RunAsync()
     {
-        const string endpoint = "https://example.invalid/v1";
-        var root = Directory.CreateTempSubdirectory("aichat-nudge-");
+        var root = Path.Combine(Path.GetTempPath(), "aichat-nudge-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
         using var stopping = new CancellationTokenSource();
-        var plugin = new AiChatPlugin();
-        var config = new PluginConfig();
-        var delivered = new List<(ChannelReference Target, IReadOnlyList<MessageSegment> Segments)>();
-        var messages = Proxy<IMessageContext>((method, args) =>
-        {
-            if (method.Name != "SendMessageAsync" || args is not [ChannelReference target, IReadOnlyList<MessageSegment> segments, CancellationToken])
-                throw new InvalidOperationException("Nudges must use a scoped proactive send.");
-            delivered.Add((target, segments));
-            return Task.FromResult(new SentMessage("sent"));
-        });
-        var configContext = Proxy<IConfigContext>((method, _) => method.Name switch
-        {
-            "get_ConfigPath" => Path.Combine(root.FullName, "config.toml"),
-            "Load" => config,
-            _ => throw new NotSupportedException(method.Name)
-        });
-        var lifetime = Proxy<IPluginLifetime>((method, _) => method.Name == "get_Stopping" ? stopping.Token : null);
-        var dashboard = Proxy<IPluginDashboard>((_, _) => null);
-        var services = Proxy<IPluginServices>((_, _) => null);
-        var host = Proxy<IBotContext>((method, _) => method.Name switch
-        {
-            "get_Config" => configContext,
-            "get_Message" => messages,
-            "get_Lifetime" => lifetime,
-            "get_Dashboard" => dashboard,
-            "get_Services" => services,
-            _ => throw new NotSupportedException(method.Name)
-        });
         try
         {
-            await plugin.OnLoad(host);
-            var events = (IBotEventSubscriber)plugin;
-            var group = new QGroupNudge { GroupId = "123", SenderId = "alice", ReceiverId = "bot" };
-            var groupEvent = new PlatformEvent
+            var sent = new List<(Channel Channel, string Text)>();
+            var pokes = new List<(string Group, string User)>();
+            var reactions = new List<(string Group, string Message, string Reaction, QReactionType Type, bool Add)>();
+            string Describe(IEnumerable<MessageSegment> segments) => string.Concat(segments.Select(s => s switch
             {
-                Kind = QEventKinds.GroupNudge, Platform = "qq", InstanceId = "qq-group",
-                SelfId = "bot", Channel = Channel.Group(group.GroupId), Raw = group
-            };
-            await events.OnEventAsync(groupEvent);
-            if (delivered.Count != 0) throw new Exception("Nudge replies must be off by default.");
-
-            var enabled = new PluginConfig { Models = [new ModelEntry { Name = "test", BaseUrl = endpoint, ApiKey = "test" }] };
-            enabled.Default.Model = "test";
-            enabled.Behaviour.ReplyToNudge = true;
-            await ((IConfigurableComponent)plugin).ApplyConfigAsync(enabled);
-            var upstream = new StubHandler(_ => JsonSerializer.Serialize(new
-            {
-                choices = new[] { new { message = new { role = "assistant", content = "我在呀！\n多余的一行" } } }
+                TextSegment t => t.Text, MentionSegment m => "@" + m.UserId, _ => ""
             }));
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            var client = (OpenAiClient)typeof(AiChatPlugin).GetField("_openAi", flags)!.GetValue(plugin)!;
-            ((Dictionary<string, HttpClient>)typeof(OpenAiClient).GetField("_clients", flags)!.GetValue(client)!)[endpoint] = new HttpClient(upstream);
-
-            var friend = new QFriendNudge { UserId = "alice", IsSelfReceive = true };
-            var friendEvent = new PlatformEvent
+            var msg = Proxy<IMessageContext>((m, args) =>
             {
-                Kind = QEventKinds.FriendNudge, Platform = "qq", InstanceId = "qq-direct",
-                Channel = Channel.Direct(friend.UserId), Raw = friend
+                if (m.Name == "GetHistoryMessagesAsync") return Task.FromResult<IReadOnlyList<MessageEvent>>([]);
+                if (args is [MessageEvent { MessageId: var id }, ..] && id.StartsWith(AiChatPlugin.NudgeMessagePrefix))
+                    throw new InvalidOperationException("A nudge has no original message to reply to or quote.");
+                if (m.Name is "SendMessageAsync" && args is [Channel channel, MessageSegment[] segments])
+                {
+                    sent.Add((channel, Describe(segments)));
+                    return Task.FromResult(new SentMessage("sent"));
+                }
+                if (m.Name is "ReplyAsync" or "QuoteReplyAsync" && args is [MessageEvent original, ..])
+                {
+                    sent.Add((original.Channel, args[1] as string ?? Describe((MessageSegment[])args[1]!)));
+                    return Task.FromResult(new SentMessage("sent"));
+                }
+                return Default(m.ReturnType);
+            });
+            var groupApi = Proxy<IQGroupApi>((m, args) =>
+            {
+                if (m.Name == "SendNudgeAsync") { pokes.Add(((string)args![0]!, (string)args[1]!)); return Task.CompletedTask; }
+                if (m.Name == "SendMessageReactionAsync" && args is [string g, string mid, string reaction, QReactionType type, bool add, CancellationToken])
+                { reactions.Add((g, mid, reaction, type, add)); return Task.CompletedTask; }
+                return Default(m.ReturnType);
+            });
+            var config = Proxy<IConfigContext>((m, _) => m.Name == "get_ConfigPath" ? Path.Combine(root, "config.toml") : Default(m.ReturnType));
+            var lifetime = Proxy<IPluginLifetime>((m, _) => m.Name == "get_Stopping" ? stopping.Token : Default(m.ReturnType));
+            var ctx = Proxy<IBotContext>((m, args) => m.Name switch
+            {
+                "get_Message" => msg,
+                "get_Config" => config,
+                "get_Lifetime" => lifetime,
+                "get_InstanceId" => "qq-group",
+                "get_Platform" => "qq",
+                "GetAdapterExtension" when m.ReturnType == typeof(IQGroupApi) => groupApi,
+                _ => Default(m.ReturnType)
+            });
+
+            var plugin = new AiChatPlugin();
+            var settings = new PluginConfig();
+            settings.Default.Model = "test";
+            settings.Models = [new ModelEntry { Name = "test", BaseUrl = "https://example.invalid/v1", ApiKey = "test" }];
+            settings.Behaviour.ReplyMode = "answer";
+            settings.ToolUse.Enabled = true;
+            settings.ToolUse.PluginTools.Enabled = false;
+            typeof(AiChatPlugin).GetField("_config", Flags)!.SetValue(plugin, settings);
+            typeof(PluginBase).GetProperty("Context", Flags)!.SetValue(plugin, ctx);
+            typeof(AiChatPlugin).GetMethod("ApplyConfigDerivatives", Flags)!.Invoke(plugin, [true]);
+            var upstream = new Upstream();
+            var client = (OpenAiClient)typeof(AiChatPlugin).GetField("_openAi", Flags)!.GetValue(plugin)!;
+            ((Dictionary<string, HttpClient>)typeof(OpenAiClient).GetField("_clients", Flags)!.GetValue(client)!)["https://example.invalid/v1"] =
+                new HttpClient(upstream);
+
+            var handleNudge = typeof(AiChatPlugin).GetMethod("HandleQqNudgeAsync", Flags)!;
+            Task Nudge(object raw, Channel channel) => (Task)handleNudge.Invoke(plugin, [new PlatformEvent
+            {
+                Kind = raw is QGroupNudge ? QEventKinds.GroupNudge : QEventKinds.FriendNudge,
+                Platform = "qq", InstanceId = "qq-group", SelfId = "bot", Channel = channel, Raw = raw
+            }])!;
+            var process = typeof(AiChatPlugin).GetMethod("ProcessAiAsync", Flags)!;
+            var resolveKey = typeof(AiChatPlugin).GetMethod("ResolveConversationKey", Flags)!;
+            var groupScene = Enum.Parse(resolveKey.GetParameters()[0].ParameterType, "Group");
+            Task Say(string id, string text) => (Task)process.Invoke(plugin, [new MessageEvent
+            {
+                Platform = "qq", InstanceId = "qq-group", SelfId = "bot", MessageId = id, Channel = Channel.Group("123"),
+                Sender = new User("10001") { Name = "alice" }, Segments = [new TextSegment(text)], Timestamp = DateTimeOffset.UtcNow
+            }, resolveKey.Invoke(plugin, [groupScene, "123", "10001"]), null, true, true, null])!;
+
+            var group = new QGroupNudge { GroupId = "123", SenderId = "10001", ReceiverId = "bot", EventId = "e1" };
+            settings.Behaviour.ReplyToNudge = false;
+            await Nudge(group, Channel.Group("123"));
+            Check(upstream.Requests.Count == 0 && sent.Count == 0, "Nudge replies must be off when disabled.");
+            settings.Behaviour.ReplyToNudge = true;
+
+            await Nudge(group with { ReceiverId = "other" }, Channel.Group("123"));
+            await Nudge(group with { SenderId = "bot" }, Channel.Group("123"));
+            Check(upstream.Requests.Count == 0, "Pokes between other users and pokes by the bot must be ignored.");
+
+            // 先聊一句，戳一戳的请求必须带上这段历史。
+            await Say("m1", "我叫小明，记住哦");
+            sent.Clear();
+            upstream.Reply = (index, body) => index switch
+            {
+                1 => new
+                {
+                    role = "assistant", content = (string?)null,
+                    tool_calls = new[] { new { id = "c1", type = "function", function = new { name = "poke_user", arguments = "{}" } } }
+                },
+                _ => Upstream.Text("小明戳我干嘛")
             };
-            await events.OnEventAsync(groupEvent with { Raw = group with { ReceiverId = "other" } });
-            await events.OnEventAsync(groupEvent with { Raw = group with { SenderId = "bot" } });
-            await events.OnEventAsync(friendEvent with { Raw = friend with { IsSelfReceive = false, IsSelfSend = true } });
-            if (upstream.Requests.Count != 0 || delivered.Count != 0)
-                throw new Exception("Pokes between other users and pokes initiated by the bot must be ignored.");
+            await Nudge(group, Channel.Group("123"));
+            Check(upstream.Requests.Count == 3, $"Nudge must run one chat turn with a tool round, got {upstream.Requests.Count - 1} requests.");
+            var nudgeRequest = upstream.Requests[1];
+            Check(nudgeRequest.Contains("我叫小明") && nudgeRequest.Contains("[戳一戳"), "Nudge request must carry the conversation history and the poke.");
+            Check(nudgeRequest.Contains("\"poke_user\""), "poke_user must be offered to the model.");
+            Check(pokes is [("123", "10001")], "poke_user without user_id must poke the current speaker back in the same group.");
+            Check(sent is [(var channel, var text)] && channel == Channel.Group("123") && text.Contains("小明戳我干嘛"),
+                "The nudge reply must be sent to the group without quoting.");
 
-            await events.OnEventAsync(groupEvent);
-            await events.OnEventAsync(friendEvent);
-            if (upstream.Requests.Count != 2 || delivered.Count != 2 ||
-                delivered[0].Target != new ChannelReference("qq-group", Channel.Group("123")) ||
-                delivered[1].Target != new ChannelReference("qq-direct", Channel.Direct("alice")) ||
-                delivered.Any(send => send.Segments is not [TextSegment { Text: "我在呀！" }]) ||
-                upstream.Requests.Any(request => request.TryGetProperty("tools", out _) ||
-                    !request.GetProperty("messages")[1].GetProperty("content").GetString()!.Contains("戳了你")))
-                throw new Exception("Each incoming poke must prompt the model and send one line to the QQ instance and chat where it occurred.");
+            await Nudge(group with { EventId = "e2" }, Channel.Group("123"));
+            Check(upstream.Requests.Count == 3, "Repeated pokes from the same person within the cooldown must be ignored.");
 
-            await ((IConfigurableComponent)plugin).ApplyConfigAsync(new PluginConfig());
-            await events.OnEventAsync(groupEvent);
-            if (delivered.Count != 2) throw new Exception("Turning off nudge replies must take effect on reload.");
-            Console.WriteLine("PASS: QQ poke replies honor live configuration, event direction, instance/channel scope, and one-line delivery");
+            upstream.Reply = (_, _) => Upstream.Text("好的");
+            await Say("m2", "刚才干嘛了");
+            Check(upstream.Requests[3].Contains("小明戳我干嘛") && upstream.Requests[3].Contains("[戳一戳"),
+                "The poke and its reply must be saved into the conversation history.");
+            Console.WriteLine("PASS: QQ pokes run as contextual chat turns, can be poked back, are saved to history, skip quoting and are throttled");
+
+            // 贴表情：只接受 QQ 表里的 Emoji，按十进制码点发送；只贴表情不写文字时不发空消息。
+            Check(ShiroBot.AiChatPlugin.Tools.ConversationToolSet.SingleEmojiCodePoint("❤️") == 0x2764 &&
+                ShiroBot.AiChatPlugin.Tools.ConversationToolSet.SingleEmojiCodePoint("😂") == 0x1F602 &&
+                ShiroBot.AiChatPlugin.Tools.ConversationToolSet.SingleEmojiCodePoint("👍🏻") is null &&
+                ShiroBot.AiChatPlugin.Tools.ConversationToolSet.SingleEmojiCodePoint("a") is null, "Emoji code point parsing is wrong.");
+            sent.Clear();
+            var start = upstream.Requests.Count;
+            upstream.Reply = (index, _) => (index - start) switch
+            {
+                0 => new
+                {
+                    role = "assistant", content = (string?)null,
+                    tool_calls = new[]
+                    {
+                        new { id = "r1", type = "function", function = new { name = "react_message", arguments = "{\"emoji\":\"😂\"}" } },
+                        new { id = "r2", type = "function", function = new { name = "react_message", arguments = "{\"emoji\":\"👍\",\"message_id\":\"301\"}" } },
+                        new { id = "r3", type = "function", function = new { name = "react_message", arguments = "{\"emoji\":\"❤\"}" } },
+                        new { id = "r4", type = "function", function = new { name = "react_message", arguments = "{\"emoji\":\"76\"}" } }
+                    }
+                },
+                _ => Upstream.Text("")
+            };
+            await Say("303", "哈哈哈笑死");
+            Check(upstream.Requests[start].Contains("\"react_message\""), "react_message must be offered in QQ groups.");
+            Check(reactions.Count == 2 && reactions.Contains(("123", "303", "128514", QReactionType.Emoji, true)) &&
+                reactions.Contains(("123", "301", "128077", QReactionType.Emoji, true)),
+                "Reactions must target the current message by default and use QQ emoji code points; emoji QQ lacks (❤) and face numbers must be rejected.");
+            Check(sent.Count == 0, "A reaction-only turn must not send an empty message: " + string.Join(" | ", sent.Select(x => x.Text)) + $" requests={upstream.Requests.Count - start}");
+            Console.WriteLine("PASS: react_message adds QQ-supported emoji reactions to the current or a given message, rejects others, and reaction-only turns stay silent");
         }
         finally
         {
             await stopping.CancelAsync();
-            await plugin.OnUnload();
-            root.Delete(recursive: true);
+            try { Directory.Delete(root, recursive: true); } catch { }
         }
     }
 }

@@ -165,12 +165,19 @@ public sealed partial class AiChatPlugin
 
     private async Task ReplyAsync(MessageEvent message, bool isGroup, string text)
     {
-        await WaitSendAsync(isGroup ? ReplyToGroup(message, text) : Context.Message.ReplyAsync(message, text), "回复")
+        await WaitSendAsync(isGroup ? ReplyToGroup(message, text)
+                : IsNudgeMessage(message) ? Context.Message.SendMessageAsync(message.Channel, [new TextSegment(text)])
+                : Context.Message.ReplyAsync(message, text), "回复")
             .ConfigureAwait(false);
     }
 
     private Task<SentMessage> ReplyToGroup(MessageEvent message, string text)
     {
+        // 戳一戳没有可引用的原消息：直接发到群里，按配置 @ 对方。
+        if (IsNudgeMessage(message))
+            return Context.Message.SendMessageAsync(message.Channel, _config.Behaviour.ReplyWithMention
+                ? [CreateReplyMention(message), new TextSegment(" " + text)]
+                : [new TextSegment(text)]);
         if (_config.Behaviour.ReplyWithMention)
         {
             MessageSegment[] segments = [CreateReplyMention(message), new TextSegment(" " + text)];

@@ -11,6 +11,9 @@ namespace ShiroBot.AiChatPlugin.Tools;
 /// <summary>统一管理工具定义、提示词、调用分发及每种工具的调用上限。</summary>
 internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAttempts = 3, int retryDelayMs = 300) : IDisposable
 {
+    /// <summary>本身就是回应的动作：调用过后模型可以不再写文字。</summary>
+    internal static readonly HashSet<string> SilentActionTools = new(StringComparer.Ordinal) { "react_message", "poke_user" };
+
     // 写时复制：技能在页面上修改后会替换 skill 工具，正在进行的对话继续用拿到的那份。
     private volatile Dictionary<string, IChatTool> _tools = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
@@ -149,7 +152,12 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
 
             if (response.ToolCalls is not { Count: > 0 })
             {
-                if (string.IsNullOrWhiteSpace(response.Content)) throw new EmptyUpstreamResponseException();
+                if (string.IsNullOrWhiteSpace(response.Content))
+                {
+                    // 贴了表情或戳了人之后不说话也是正常的回应。
+                    if (called.Overlaps(SilentActionTools)) return visiblePrefix.TrimEnd();
+                    throw new EmptyUpstreamResponseException();
+                }
                 // 流式时文字已经发出，无法收回，只在非流式回复上核对。
                 if (!corrected && onContent is null && round < maxRounds &&
                     verifyFinal?.Invoke(response.Content, called) is { } correction)
