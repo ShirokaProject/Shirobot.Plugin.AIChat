@@ -125,6 +125,7 @@ internal static class ImageGenerationClient
                     if (response.StatusCode == HttpStatusCode.BadRequest)
                     {
                         var error = await ReadErrorAsync(response.Content, timeout.Token).ConfigureAwait(false);
+                        BotLog.Warning($"[AiChat] 生图请求第 {attempt}/{maxAttempts} 次返回 HTTP 400：code={error.Code} param={error.Param} message={error.Message}");
                         if (canRetry && images is { Count: > 0 } && !repaired.Contains("gif_input") &&
                             error.Code is "invalid_image_file" or "invalid_image_format" or "unsupported_image_format" &&
                             images.Any(image => image.Mime == "image/gif"))
@@ -141,12 +142,21 @@ internal static class ImageGenerationClient
                         {
                             reason = "HTTP 400，兼容参数";
                         }
+                        else if (canRetry && !IsFatal(error, config) && repaired.Add("unchanged"))
+                        {
+                            // Nothing left to adjust: some gateways map upstream hiccups to 400, so try once more as is.
+                            reason = "HTTP 400，原样重试";
+                        }
                         else
                         {
                             if (config.OutputFormat == "gif" && (error.Message.Contains("gif", StringComparison.OrdinalIgnoreCase) || error.Param == "output_format") &&
                                 new[] { "not enabled", "not supported", "not available", "unsupported", "preview" }.Any(marker => error.Message.Contains(marker, StringComparison.OrdinalIgnoreCase)))
                                 throw new ImageGenerationException("当前生图接口或模型未开放 GIF 输出，请更换已支持GIF的接口/模型，或选择静态图片格式。");
-                            throw new ImageGenerationException("生图接口返回 HTTP 400，请检查内容、模型和所选参数。");
+                            if (IsRejected(error))
+                                throw new ImageGenerationException("生图请求被上游内容审核拒绝，请调整描述或参考图后再试。");
+                            throw new ImageGenerationException(attempt > 1
+                                ? $"生图接口返回 HTTP 400，已自动调整参数重试 {attempt - 1} 次仍失败，请检查内容、模型和所选参数。"
+                                : "生图接口返回 HTTP 400，请检查内容、模型和所选参数。");
                         }
                     }
                     else if (canRetry && UpstreamHttpException.IsTransientStatusCode(response.StatusCode))
@@ -210,58 +220,62 @@ internal static class ImageGenerationClient
             if (read == 0) break;
             count += read;
         }
-        if (count > limit) return new("", "oversized_error", "");
+        // Keep a short raw excerpt so logs show why a gateway refused even when its body is not JSON.
+        string Excerpt() => Clip(Encoding.UTF8.GetString(bytes, 0, Math.Min(count, limit)));
+        if (count > limit) return new("", "oversized_error", Excerpt());
         try
         {
             using var doc = JsonDocument.Parse(bytes.AsMemory(0, count));
             var root = doc.RootElement;
             if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var error)) root = error;
-            if (root.ValueKind == JsonValueKind.String) return new("", "", root.GetString() ?? "");
+            if (root.ValueKind == JsonValueKind.String) return new("", "", Clip(root.GetString() ?? ""));
             string Get(string name) => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.String ? field.GetString() ?? "" : "";
-            return new(Get("param"), Get("code"), Get("message"));
+            var code = Get("code");
+            if (code.Length == 0) code = Get("type");
+            return new(Get("param"), code, Clip(Get("message")));
         }
-        catch (JsonException) { return new("", "unparsed_error", ""); }
+        catch (JsonException) { return new("", "unparsed_error", Excerpt()); }
+    }
+
+    private static string Clip(string text)
+    {
+        text = text.ReplaceLineEndings(" ").Trim();
+        return text.Length <= 300 ? text : text[..300] + "…";
+    }
+
+    private static readonly string[] GifUnsupportedMarkers = ["not enabled", "not supported", "not available", "unsupported", "preview"];
+    private static readonly string[] RejectionMarkers = ["safety", "moderation", "policy", "content_filter", "content filter", "refusal", "inappropriate", "sensitive"];
+    private static readonly string[] AccountMarkers = ["billing", "quota", "permission", "api key", "authentication", "unauthorized"];
+
+    private static string Diagnostic(UpstreamError error) => (error.Code + " " + error.Message).ToLowerInvariant();
+
+    /// <summary>The upstream refused the content itself; changing parameters cannot help.</summary>
+    internal static bool IsRejected(UpstreamError error) => RejectionMarkers.Any(Diagnostic(error).Contains);
+
+    /// <summary>Errors that no parameter change or repeat can fix: content refusal, account problems, disabled GIF output.</summary>
+    internal static bool IsFatal(UpstreamError error, ImageGenerationSection config)
+    {
+        var diagnostic = Diagnostic(error);
+        if (config.OutputFormat == "gif" && diagnostic.Contains("gif") && GifUnsupportedMarkers.Any(diagnostic.Contains)) return true;
+        return IsRejected(error) || AccountMarkers.Any(diagnostic.Contains);
     }
 
     internal static bool TryRepair(UpstreamError error, ImageGenerationSection config, HashSet<string> omitted,
         HashSet<string> repaired, ref string size, ref string quality)
     {
-        if (error.Code is "oversized_error" or "unparsed_error") return false;
-        var diagnostic = (error.Code + " " + error.Message).ToLowerInvariant();
-        if (config.OutputFormat == "gif" && diagnostic.Contains("gif") &&
-            new[] { "not enabled", "not supported", "not available", "unsupported", "preview" }.Any(diagnostic.Contains)) return false;
-        if (new[] { "safety", "moderation", "policy", "content_filter", "content filter", "refusal", "billing", "quota", "permission", "api key", "authentication", "unauthorized" }.Any(diagnostic.Contains)) return false;
+        if (IsFatal(error, config)) return false;
+        var diagnostic = Diagnostic(error);
         var param = error.Param.ToLowerInvariant().Split('.').Last();
         var adjustable = new[] { "output_compression", "background", "quality", "size", "output_format", "frame_count", "frame_duration_ms" };
-        if (param.Length == 0)
+        if (param.Length == 0 && error.Code is not ("oversized_error" or "unparsed_error"))
         {
             // Only infer a field from a genuine parameter-related error.
             if (new[] { "unsupported", "not support", "invalid", "unknown", "unrecognized", "must be", "must have", "expected" }.Any(diagnostic.Contains))
                 param = adjustable.FirstOrDefault(diagnostic.Contains) ?? "";
         }
-        if (param.Length > 0)
-        {
-            if (!adjustable.Contains(param) || !repaired.Add(param)) return false;
-            switch (param)
-            {
-                case "size":
-                    var standard = "1024x1024";
-                    var edges = size.Split('x');
-                    if (edges.Length == 2 && int.TryParse(edges[0], out var width) && int.TryParse(edges[1], out var height))
-                        standard = width > height ? "1536x1024" : height > width ? "1024x1536" : standard;
-                    if (size == standard) return omitted.Add("size");
-                    size = standard; return true;
-                case "quality":
-                    if (quality is "xhigh" or "max") { quality = "high"; return true; }
-                    return omitted.Add("quality");
-                case "background": return omitted.Add(param);
-                case "output_format": return config.OutputFormat == "png" && omitted.Add(param);
-                case "output_compression": return config.OutputFormat is "jpeg" or "webp" && omitted.Add(param);
-                case "frame_count": return config.OutputFormat == "gif" && config.FrameCount == 9 && omitted.Add(param);
-                case "frame_duration_ms": return config.OutputFormat == "gif" && config.FrameDurationMs == 200 && omitted.Add(param);
-            }
-            return false;
-        }
+        // A named field that cannot be adjusted (or was already) still falls through to dropping optional defaults.
+        if (param.Length > 0 && adjustable.Contains(param) && repaired.Add(param) && RepairParam(param, config, omitted, ref size, ref quality))
+            return true;
         // A generic 400 may come from a strict compatible gateway: remove only defaults.
         if (!repaired.Add("defaults")) return false;
         var changed = false;
@@ -269,6 +283,29 @@ internal static class ImageGenerationClient
         if (quality == "auto") changed |= omitted.Add("quality");
         if (config.OutputFormat == "png") changed |= omitted.Add("output_format");
         return changed;
+    }
+
+    private static bool RepairParam(string param, ImageGenerationSection config, HashSet<string> omitted, ref string size, ref string quality)
+    {
+        switch (param)
+        {
+            case "size":
+                var standard = "1024x1024";
+                var edges = size.Split('x');
+                if (edges.Length == 2 && int.TryParse(edges[0], out var width) && int.TryParse(edges[1], out var height))
+                    standard = width > height ? "1536x1024" : height > width ? "1024x1536" : standard;
+                if (size == standard) return omitted.Add("size");
+                size = standard; return true;
+            case "quality":
+                if (quality is "xhigh" or "max") { quality = "high"; return true; }
+                return omitted.Add("quality");
+            case "background": return omitted.Add(param);
+            case "output_format": return config.OutputFormat == "png" && omitted.Add(param);
+            case "output_compression": return config.OutputFormat is "jpeg" or "webp" && omitted.Add(param);
+            case "frame_count": return config.OutputFormat == "gif" && config.FrameCount == 9 && omitted.Add(param);
+            case "frame_duration_ms": return config.OutputFormat == "gif" && config.FrameDurationMs == 200 && omitted.Add(param);
+        }
+        return false;
     }
 
     // A DOM also rents a metadata buffer based on the multi-MB JSON size even

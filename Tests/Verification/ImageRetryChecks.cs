@@ -38,6 +38,41 @@ internal static class ImageRetryChecks
         })) await ImageGenerationClient.GenerateAsync("https://example.invalid/v1", "test", "image-model", "prompt", new(), "", default, handler: handler);
         Check(calls == 2, "Generic 400 did not retry once.");
 
+        // A non-JSON gateway 400 and a 400 naming a field that cannot be adjusted still get the defaults fallback.
+        foreach (var first in new Func<HttpResponseMessage>[] {
+            () => new(HttpStatusCode.BadRequest) { Content = new StringContent("<html>400 Bad Request</html>", Encoding.UTF8, "text/html") },
+            () => Error("prompt", "invalid prompt") })
+        {
+            calls = 0;
+            using var handler = new Handler(async (request, cancellationToken) => {
+                calls++; using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                if (calls == 1) return first();
+                Check(!body.RootElement.TryGetProperty("background", out _) && !body.RootElement.TryGetProperty("output_format", out _), "Fallback did not drop optional defaults.");
+                return Success();
+            });
+            await ImageGenerationClient.GenerateAsync("https://example.invalid/v1", "test", "image-model", "prompt", new(), "", default, handler: handler, retryDelayMs: 100);
+            Check(calls == 2, "Unparsed or non-adjustable 400 did not retry with defaults dropped.");
+        }
+
+        // With nothing left to drop, a non-fatal 400 is repeated once unchanged, and only once.
+        calls = 0;
+        var explicitConfig = new ImageGenerationSection { Background = "opaque", Quality = "high", OutputFormat = "jpeg" };
+        using (var handler = new Handler((_, _) => { calls++; return Task.FromResult(Error(message: "Bad Request")); }))
+        {
+            try { await ImageGenerationClient.GenerateAsync("https://example.invalid/v1", "test", "image-model", "prompt", explicitConfig, "", default, handler: handler, maxAttempts: 5, retryDelayMs: 100); throw new Exception("Expected failure."); }
+            catch (ImageGenerationException ex) { Check(ex.Message.Contains("重试 1 次"), "Final 400 message must say it retried."); }
+            Check(calls == 2, "Unchanged 400 retry must happen exactly once.");
+        }
+
+        // Content refusals never retry and say so.
+        calls = 0;
+        using (var handler = new Handler((_, _) => { calls++; return Task.FromResult(Error(message: "Your request was rejected by the safety system.", code: "moderation_blocked")); }))
+        {
+            try { await ImageGenerationClient.GenerateAsync("https://example.invalid/v1", "test", "image-model", "prompt", new(), "", default, handler: handler); throw new Exception("Expected failure."); }
+            catch (ImageGenerationException ex) { Check(ex.Message.Contains("审核"), "Refusal must be reported as a moderation rejection."); }
+            Check(calls == 1, "Content refusal retried.");
+        }
+
         calls = 0;
         using (var handler = new Handler(async (request, cancellationToken) => {
             calls++;

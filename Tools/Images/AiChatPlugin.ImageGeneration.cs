@@ -243,7 +243,11 @@ public sealed partial class AiChatPlugin
         }
     }
 
-    private static async Task<bool> TryReactAsync(string kind, Func<CancellationToken, Task> react, CancellationToken ct)
+    // Platforms whose adapter advertises Unicode reactions but rejected one (e.g. QQ via Milky): skip straight to the next way.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _unicodeReactionRejected = new(StringComparer.OrdinalIgnoreCase);
+
+    private static async Task<bool> TryReactAsync(string kind, Func<CancellationToken, Task> react, CancellationToken ct,
+        Action<Exception>? failed = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
@@ -255,6 +259,7 @@ public sealed partial class AiChatPlugin
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             BotLog.Warning($"[AiChat] 生图进度{kind}失败，改用下一种方式：{ex.GetType().Name}: {ex.Message}");
+            failed?.Invoke(ex);
             return false;
         }
     }
@@ -264,11 +269,15 @@ public sealed partial class AiChatPlugin
         // 依次尝试通用表情回应、QQ 系统表情，都不行再发一条等待消息；前一种失败不影响后一种。
         var service = Context.GetAdapterExtension<IMessageReactionService>();
         if (service is not null && message.InstanceId is { Length: > 0 } id &&
+            !_unicodeReactionRejected.ContainsKey(message.Platform) &&
             service.GetReactionCapabilities(message.Channel).HasFlag(ReactionCapabilities.Unicode))
         {
             var reference = new MessageReference(id, message.Channel, message.MessageId);
             var emoji = new UnicodeReactionEmoji("🎨");
-            if (await TryReactAsync("表情回应", token => service.SetReactionAsync(reference, emoji, true, token), ct).ConfigureAwait(false))
+            if (await TryReactAsync("表情回应", token => service.SetReactionAsync(reference, emoji, true, token), ct,
+                    // A timeout says nothing about support; an adapter error means this platform refuses the emoji.
+                    ex => { if (ex is not OperationCanceledException) _unicodeReactionRejected.TryAdd(message.Platform, 0); })
+                .ConfigureAwait(false))
                 return async () => { using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     await service.SetReactionAsync(reference, emoji, false, stop.Token).ConfigureAwait(false); };
         }
