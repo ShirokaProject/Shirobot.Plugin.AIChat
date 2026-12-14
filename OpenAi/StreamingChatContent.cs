@@ -58,6 +58,11 @@ internal sealed class StreamingChatContent : HttpContent
             await WriteAsync(stream, ",\"max_completion_tokens\":", ct);
             await JsonSerializer.SerializeAsync(stream, tokens, JsonOptions, ct);
         }
+        if (request.ReasoningEffort is {} reasoningEffort)
+        {
+            await WriteAsync(stream, ",\"reasoning_effort\":", ct);
+            await JsonSerializer.SerializeAsync(stream, reasoningEffort, JsonOptions, ct);
+        }
         if (request.ToolChoice is { } toolChoice)
         {
             await WriteAsync(stream, ",\"tool_choice\":", ct);

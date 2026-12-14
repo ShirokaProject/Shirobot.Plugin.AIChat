@@ -352,6 +352,8 @@ public sealed partial class AiChatPlugin
         # Gemini 模型默认开启视频输入；其他模型需显式设置 true，上游须支持 video_url
         # supports_video = true
         display_name = "GPT-4o Mini"
+        # 推理强度，作为 reasoning_effort 发送；默认不发送，由服务商决定
+        # reasoning_effort = "high"
 
         [[models]]
         name = "deepseek-chat"

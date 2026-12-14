@@ -23,6 +23,8 @@ MP3 可作为普通文件上传，包括 QQ 群文件、私聊文件及其他适
 
 MCP 可通过 `file_transfer_url` 双向传递附件：`get_input_files` 取聊天附件、`upload_mcp_file` 上传沙盒，MCP 导出的文件自动变成当前请求可发送的 `file_id`；`send_file` 支持文件、图片及 `as_audio` 语音。专用 Python 容器、永久环境与临时任务清理见 [部署说明](deploy/python-sandbox/README.md)。
 
+模型可在 `[[models]]` 中设置 `reasoning_effort`（如 DeepSeek 的 `none` / `low` / `high` / `max`），原样作为 `reasoning_effort` 发给上游；默认不发送，由服务商决定。
+
 插件接口在 Dashboard 的「插件工具」页点击「接入」即可添加，也可用「批量选择接入」选择多个接口一次添加，自动使用接口默认设置；需要修改时在已接入列表点击「自定义」。批量接入自动避让工具名冲突，整批校验通过后一次保存，已有接入和未选择的接口不变。开启 `tool_use.plugin_tools` 后才提供给模型。新发现的接口默认不启用；每个接入项绑定提供方插件和完整服务名，可自定义工具名、说明、参数 Schema、提示词和权限。插件工具不限制调用次数；`tool_use.max_rounds = 0` 表示全局工具循环不限轮次，直到任务完成或取消。普通 JSON 接口直接接收参数；`context-v1` 接口另外收到可信会话、`task_id` 和附件，旧 `chat.tool.*` 也可手动接入。
 
 插件工具支持附件：模型参数中的 `file_ids` 由 AIChat 解析为可信文件快照；提供方在响应的 `files` 中返回 `local_path`、`file_name`、`mime`，AIChat 生成当前轮次的 `file_id`，并把图片回填给视觉模型。文件路径不会交给模型。Playground 的 `playground.*` 是仅依赖 SDK 的通用沙盒服务，支持 Shell、Python、永久环境和临时任务回收，无需额外 Python MCP 服务。

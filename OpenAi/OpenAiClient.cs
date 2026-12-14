@@ -74,7 +74,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         BotLog.Info($"[AiChat] 请求 {model.Name}: messages={request.Messages.Count}, body=streaming");
-        httpReq.Content = new StreamingChatContent(Prepare(request));
+        httpReq.Content = new StreamingChatContent(Prepare(model, request));
 
         return await SendAndParseAsync(http, httpReq, model, request, ct).ConfigureAwait(false);
     }
@@ -91,7 +91,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         using var httpReq = new HttpRequestMessage(HttpMethod.Post, JoinUrl(baseUrl, "chat/completions"));
         httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
         httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        httpReq.Content = new StreamingChatContent(Prepare(request));
+        httpReq.Content = new StreamingChatContent(Prepare(model, request));
         return await SendAndParseMessageAsync(GetClient(baseUrl), httpReq, model, request, ct).ConfigureAwait(false);
     }
 
@@ -112,7 +112,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         using var httpReq = new HttpRequestMessage(HttpMethod.Post, JoinUrl(baseUrl, "chat/completions"));
         httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
         httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        httpReq.Content = new StreamingChatContent(Prepare(request));
+        httpReq.Content = new StreamingChatContent(Prepare(model, request));
         return await SendIncrementalMessageAsync(GetClient(baseUrl), httpReq, model, request, onContent, ct).ConfigureAwait(false);
     }
 
@@ -142,7 +142,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         var request = StreamingChatContent.CreateRequest(model.Name, messages, stream: onContent is not null,
             maxCompletionTokens: defaults.OutputTokenLimit());
-        httpReq.Content = new StreamingChatContent(Prepare(request));
+        httpReq.Content = new StreamingChatContent(Prepare(model, request));
 
         var imageCount = messages.Sum(m => m.Segments.Count(s => s.Kind == SegmentKind.Image));
         BotLog.Info($"[AiChat] 流式请求 {model.Name}: messages={messages.Count}, image 段={imageCount}");
@@ -372,14 +372,20 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         return choice.Message ?? throw new EmptyUpstreamResponseException();
     }
 
-    /// <summary>流式请求按配置附带 include_usage。</summary>
-    private OpenAiChatRequest Prepare(OpenAiChatRequest request)
+    /// <summary>流式请求按配置附带 include_usage；reasoning_effort 取自模型配置。</summary>
+    private OpenAiChatRequest Prepare(ModelEntry model, OpenAiChatRequest request)
     {
         request.IncludeUsage = streamUsage && request.Stream;
         request.CapturePrefix = usage is not null;
         request.SentPrefix = null;
+        if (string.IsNullOrWhiteSpace(request.ReasoningEffort))
+            request.ReasoningEffort = NormalizeReasoningEffort(model.ReasoningEffort);
         return request;
     }
+
+    /// <summary>配置里的 reasoning_effort：空白视为不发送（返回 null），其余去空白并转小写。</summary>
+    private static string? NormalizeReasoningEffort(string? effort)
+        => string.IsNullOrWhiteSpace(effort) ? null : effort.Trim().ToLowerInvariant();
 
     /// <summary>从普通 JSON 响应或整段 SSE 文本里读出 usage；SSE 取最后一个带 usage 的 chunk。</summary>
     private static UsageReading? ReadUsage(string raw)

@@ -58,4 +58,11 @@ public sealed class ModelEntry
     internal bool AcceptsVideo => SupportsVideo ?? Name.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase);
     [ConfigField("模型列表中展示的友好名称。", Label = "模型显示名称")]
     public string? DisplayName { get; set; }
+
+    /// <summary>
+    /// 作为 reasoning_effort 传给上游的推理强度；默认留空，不发送。
+    /// DeepSeek V4.1 系列可填 none / low / high / max，其他服务商按各自文档填写。
+    /// </summary>
+    [ConfigField("作为 reasoning_effort 传给上游的推理强度，默认留空，不在请求里发送。DeepSeek 可填 none / low / high / max；其他服务商按各自文档填写（如 low / medium / high / xhigh）。", Label = "推理强度 (reasoning_effort)")]
+    public string? ReasoningEffort { get; set; }
 }
