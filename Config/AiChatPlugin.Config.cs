@@ -86,6 +86,14 @@ public sealed partial class AiChatPlugin
         compact_prompt = "你负责维护聊天机器人在这个会话中的历史摘要。把【已有历史摘要】和【新增对话】合并成更新后的完整摘要，只输出摘要本身，不要回复对话。\n按以下分类用简短条目记录，没有内容的分类省略：\n人物：每个人的称呼和 ID、身份、偏好、提到的个人信息\n事实与约定：已确认的事实、做出的决定、对机器人的要求或设定\n进行中：未完成的话题、待办、答应过的事\n近期话题：最近聊过的主要内容，每项一句话\n保留名字、数字、时间等具体细节，删除寒暄和已经过时的内容。"
 
         [resources]
+        # 音频下载及转换后的单条大小上限；Gemini 默认支持音频输入
+        max_audio_bytes = 10485760
+        # SILK 解码或 FFmpeg 转换的最长时长
+        max_audio_seconds = 180
+        # OGG、M4A 等格式转 WAV 使用；WAV、MP3 和 QQ SILK 不需要 FFmpeg
+        audio_ffmpeg_path = "ffmpeg"
+        # 单条视频大小上限；Gemini 默认支持视频输入，上游须支持 video_url
+        max_video_bytes = 16777216
         # 单张图片最大字节
         max_image_bytes = 8388608
         # 读取文本类文件的最大字节
@@ -136,7 +144,9 @@ public sealed partial class AiChatPlugin
         conversation_tools = true
         # 是否启用工具调用；关闭后不暴露任何工具及其提示词
         enabled = true
-        # 工具调用轮数上限（1-8），达到后要求模型输出最终回答
+        # 可选：独立执行工具的模型；留空沿用当前聊天模型直接操作工具
+        execution_model = ""
+        # 工具调用轮数上限（0 表示不限；1-30 达到后要求模型输出最终回答）
         max_rounds = 3
         # 独立查询工具的并发数（1-16），修改状态的工具保留顺序
         max_parallel_calls = 4
@@ -257,12 +267,25 @@ public sealed partial class AiChatPlugin
         output_compression = 100
 
         [tool_use.plugin_tools]
-        # 向模型提供其他插件以 chat.tool.* 注册的工具（例如 MemePlugin 的 send_meme）；需要宿主 1.0.3
+        # 仅提供手动登记的插件接口；请在 Dashboard 的“插件工具”页面接入
         enabled = true
         # 主动插话时也提供；默认关闭，避免刷屏
         allow_proactive = false
         # 不提供的工具名称，例如 ["send_meme"]
         disabled = []
+        entries = []
+
+        # 示例：普通 JSON 服务直接传参数；context-v1 服务会收到可信会话和附件
+        # [[tool_use.plugin_tools.entries]]
+        # provider_id = "ShiroBot.Plugin.Playground"
+        # service = "playground.exec"
+        # name = "sandbox_exec"
+        # enabled = true
+        # admin_only = true
+        # allow_proactive = false
+        # description = ""  # 留空读取接口元数据；参数 schema 同理
+        # parameters = ""
+        # prompt = "使用沙盒处理文件时，output_files 填写任务内输出路径，再用 send_file 发送返回的 file_id。"
 
         [plugin_api]
         # 让其他插件借用这里配置的模型，例如 MemePlugin 的 AI 标注；需要宿主 1.0.3
@@ -324,6 +347,10 @@ public sealed partial class AiChatPlugin
         name = "gpt-4o-mini"
         provider = "openai"
         supports_vision = true
+        # Gemini 模型默认开启音频输入；其他模型需显式设置 true，上游须支持 input_audio
+        # supports_audio = true
+        # Gemini 模型默认开启视频输入；其他模型需显式设置 true，上游须支持 video_url
+        # supports_video = true
         display_name = "GPT-4o Mini"
 
         [[models]]

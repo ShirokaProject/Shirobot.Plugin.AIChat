@@ -446,6 +446,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
             {
                 "chat" or "proactive" => $"{upstream}\n{source}\n{modelId}\nconversation",
                 "timer" => $"{upstream}\n{source}\n{modelId}\ntimer",
+                "tool_execution" => $"{upstream}\n{source}\n{modelId}\ntool_execution",
                 _ => null
             };
             usage.Record(new UsageRecord(DateTimeOffset.Now, modelId, source, purpose, tokens?.PromptTokens ?? 0, tokens?.CompletionTokens ?? 0,

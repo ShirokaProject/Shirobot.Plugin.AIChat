@@ -144,9 +144,29 @@ internal sealed class StreamingChatContent : HttpContent
                 await JsonSerializer.SerializeAsync(stream, segment.Text ?? "", JsonOptions, ct);
                 await WriteAsync(stream, "}", ct);
             }
+            else if (segment.Kind == SegmentKind.Audio)
+            {
+                await WriteAsync(stream, "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"", ct);
+                if (segment.B64FilePath is { } audioPath)
+                {
+                    await using var audio = new FileStream(audioPath, FileMode.Open, FileAccess.Read,
+                        FileShare.Read, 16384, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    // ResourceCache stores a data URL; input_audio.data requires bare base64.
+                    audio.Position = Encoding.ASCII.GetByteCount($"data:{segment.Mime};base64,");
+                    await audio.CopyToAsync(stream, 16384, ct);
+                }
+                else if (segment.InlineBytes is { } audioBytes)
+                    await WriteBase64Async(stream, audioBytes, ct);
+                else throw new InvalidDataException("Audio has no cached or inline data.");
+                await WriteAsync(stream, "\",\"format\":", ct);
+                await JsonSerializer.SerializeAsync(stream, segment.AudioFormat, JsonOptions, ct);
+                await WriteAsync(stream, "}}", ct);
+            }
             else
             {
-                await WriteAsync(stream, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"", ct);
+                await WriteAsync(stream, segment.Kind == SegmentKind.Video
+                    ? "{\"type\":\"video_url\",\"video_url\":{\"url\":\""
+                    : "{\"type\":\"image_url\",\"image_url\":{\"url\":\"", ct);
                 if (segment.B64FilePath is {} path)
                 {
                     // These files are generated internally and contain only a data-URL prefix and base64.
@@ -178,24 +198,29 @@ internal sealed class StreamingChatContent : HttpContent
                 else if (segment.InlineBytes is {} bytes)
                 {
                     await WriteAsync(stream, $"data:{segment.Mime};base64,", ct);
-                    var buffer = ArrayPool<byte>.Shared.Rent(16384);
-                    try
-                    {
-                        const int chunk = 12 * 1024; // divisible by three; 16 KiB base64 output
-                        for (int offset = 0; offset < bytes.Length; offset += chunk)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            var count = Math.Min(chunk, bytes.Length - offset);
-                            System.Buffers.Text.Base64.EncodeToUtf8(bytes.AsSpan(offset, count), buffer, out _, out int written);
-                            await stream.WriteAsync(buffer.AsMemory(0, written), ct);
-                        }
-                    }
-                    finally { ArrayPool<byte>.Shared.Return(buffer); }
+                    await WriteBase64Async(stream, bytes, ct);
                 }
                 else throw new InvalidDataException("Image has no cached or inline data.");
                 await WriteAsync(stream, "\"}}", ct);
             }
         }
         await WriteAsync(stream, "]", ct);
+    }
+
+    private static async Task WriteBase64Async(Stream stream, byte[] bytes, CancellationToken ct)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(16384);
+        try
+        {
+            const int chunk = 12 * 1024;
+            for (var offset = 0; offset < bytes.Length; offset += chunk)
+            {
+                ct.ThrowIfCancellationRequested();
+                var count = Math.Min(chunk, bytes.Length - offset);
+                System.Buffers.Text.Base64.EncodeToUtf8(bytes.AsSpan(offset, count), buffer, out _, out int written);
+                await stream.WriteAsync(buffer.AsMemory(0, written), ct);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 }

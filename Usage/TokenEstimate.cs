@@ -30,7 +30,7 @@ internal static class TokenEstimate
         tokens += message.Content switch
         {
             ChatMessageDescriptor descriptor => descriptor.Segments.Sum(segment =>
-                segment.Kind == SegmentKind.Image ? ImageTokens : (long)Text(segment.Text)),
+                segment.Kind switch { SegmentKind.Image => ImageTokens, SegmentKind.Audio => 4800L, SegmentKind.Video => 12000L, _ => Text(segment.Text) }),
             string text => Text(text),
             null => 0,
             var other => Text(PluginJson.Serialize(other))

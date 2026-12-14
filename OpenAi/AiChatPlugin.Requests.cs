@@ -85,8 +85,8 @@ public sealed partial class AiChatPlugin
     }
 
     private List<OpenAiMessage> BuildOpenAiMessages(string systemPrompt, IReadOnlyList<ChatTurn> history, ChatTurn currentUserTurn,
-        IReadOnlyList<ChatPart>? extras = null, bool supportsVision = true)
-        => BuildVisionMessages(systemPrompt, history, currentUserTurn, supportsVision, extras)
+        IReadOnlyList<ChatPart>? extras = null, bool supportsVision = true, bool supportsAudio = false, bool supportsVideo = false)
+        => BuildVisionMessages(systemPrompt, history, currentUserTurn, supportsVision, extras, supportsAudio, supportsVideo)
             .Select(message => new OpenAiMessage { Role = message.Role, Content = message }).ToList();
 
     private List<ChatMessageDescriptor> BuildMessageDescriptors(string systemPrompt, IReadOnlyList<ChatTurn> history, ChatTurn currentUserTurn,
@@ -99,7 +99,7 @@ public sealed partial class AiChatPlugin
     /// </summary>
     /// <param name="extras">只属于本次请求的内容（会话上下文、程序附加参考等），单独成一条放在当前用户消息之后，不进历史。</param>
     internal List<ChatMessageDescriptor> BuildVisionMessages(string systemPrompt, IReadOnlyList<ChatTurn> history, ChatTurn current, bool supportsVision,
-        IReadOnlyList<ChatPart>? extras = null)
+        IReadOnlyList<ChatPart>? extras = null, bool supportsAudio = false, bool supportsVideo = false)
     {
         var messages = new List<ChatMessageDescriptor>
         {
@@ -112,8 +112,8 @@ public sealed partial class AiChatPlugin
         ChatMessageDescriptor UserWithRecords(ChatTurn turn, int index)
         {
             var descriptor = inline is null
-                ? TurnToDescriptor(turn, false)
-                : TurnToDescriptor(turn, part => inline.Contains((index, part)), ImagePart.NotAttachedPlaceholder);
+                ? TurnToDescriptor(turn, _ => false, ImagePart.HistoryPlaceholder, supportsAudio && index == history.Count, supportsVideo && index == history.Count)
+                : TurnToDescriptor(turn, part => inline.Contains((index, part)), ImagePart.NotAttachedPlaceholder, supportsAudio && index == history.Count, supportsVideo && index == history.Count);
             if (records.Count == 0) return descriptor;
             descriptor.Segments.Insert(0, new ContentSegment
             {
@@ -221,7 +221,7 @@ public sealed partial class AiChatPlugin
         TurnToDescriptor(turn, _ => includeImages, ImagePart.HistoryPlaceholder);
 
     /// <param name="includeImageAt">按片段下标决定这张图发原图还是占位文字。</param>
-    private ChatMessageDescriptor TurnToDescriptor(ChatTurn turn, Func<int, bool> includeImageAt, string placeholder)
+    private ChatMessageDescriptor TurnToDescriptor(ChatTurn turn, Func<int, bool> includeImageAt, string placeholder, bool includeAudio = false, bool includeVideo = false)
     {
         if (turn.Role == "assistant")
         {
@@ -267,6 +267,26 @@ public sealed partial class AiChatPlugin
                     {
                         segments.Add(new ContentSegment { Kind = SegmentKind.Text, Text = "[图片读取失败]" });
                     }
+                    break;
+
+                case AudioPart audio:
+                    var audioPath = includeAudio ? GetB64FilePath(audio.CachePath) : null;
+                    if (includeAudio && (audioPath is not null || audio.InlineBytes is { Length: > 0 }))
+                    {
+                        segments.Add(new ContentSegment { Kind = SegmentKind.Audio, B64FilePath = audioPath,
+                            InlineBytes = audio.InlineBytes, AudioFormat = audio.Format, Mime = audio.Mime });
+                        if (!string.IsNullOrWhiteSpace(audio.Transcript))
+                            segments.Add(new ContentSegment { Kind = SegmentKind.Text, Text = $"[平台语音转写：{audio.Transcript}]" });
+                    }
+                    else segments.Add(new ContentSegment { Kind = SegmentKind.Text, Text = audio.Placeholder });
+                    break;
+
+                case VideoPart video:
+                    var videoPath = includeVideo ? GetB64FilePath(video.CachePath) : null;
+                    if (includeVideo && (videoPath is not null || video.InlineBytes is { Length: > 0 }))
+                        segments.Add(new ContentSegment { Kind = SegmentKind.Video, B64FilePath = videoPath,
+                            InlineBytes = video.InlineBytes, Mime = video.Mime });
+                    else segments.Add(new ContentSegment { Kind = SegmentKind.Text, Text = VideoPart.Placeholder });
                     break;
 
                 case FileTextPart ft:

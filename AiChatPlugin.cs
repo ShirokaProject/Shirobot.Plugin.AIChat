@@ -121,6 +121,7 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
         Context.Lifetime.SetInterval(TimeSpan.FromMinutes(1), _ => _usage.SaveAsync());
         RegisterUsagePage();
         RegisterSkillsPage();
+        RegisterPluginToolsPage();
 
         // 从配置了 fetch_models = true 的 provider 自动拉取模型列表
         await FetchAndMergeProviderModelsAsync().ConfigureAwait(false);

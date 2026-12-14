@@ -5,10 +5,11 @@ using ShiroBot.AiChatPlugin.OpenAi;
 using ShiroBot.SDK.Abstractions;
 using ShiroBot.AiChatPlugin.Tools.Skills;
 using ShiroBot.AiChatPlugin.Tools.Web;
+using ShiroBot.AiChatPlugin.Resources;
 
 namespace ShiroBot.AiChatPlugin.Tools;
 
-/// <summary>统一管理工具定义、提示词、调用分发及每种工具的调用上限。</summary>
+/// <summary>统一管理工具定义、提示词和调用分发。</summary>
 internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAttempts = 3, int retryDelayMs = 300) : IDisposable
 {
     /// <summary>本身就是回应的动作：调用过后模型可以不再写文字。</summary>
@@ -70,7 +71,8 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
 
     public async Task<string> ChatAsync(OpenAiClient client, ModelEntry model,
         List<OpenAiMessage> messages, int maxRounds, Func<string, Task>? onContent = null, CancellationToken ct = default, IReadOnlyList<IChatTool>? contextualTools = null, bool readOnlyOnly = false, int? maxOutputTokens = null,
-        Func<string, IReadOnlySet<string>, string?>? verifyFinal = null)
+        Func<string, IReadOnlySet<string>, string?>? verifyFinal = null, ModelEntry? executionModel = null,
+        List<OpenAiMessage>? executionTranscript = null, DownloadedFiles? files = null)
     {
         var tools = _tools.Where(pair => !readOnlyOnly || pair.Value is IReadOnlyChatTool)
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
@@ -81,6 +83,23 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                 if (tool is HttpFetchTool && tools.GetValueOrDefault(name) is HttpFetchTool) tools[name] = tool;
                 else tools.Add(name, tool);
             }
+        if (executionModel is not null && tools.Count > 0)
+        {
+            using var executor = new ToolExecutionTool(this, client, executionModel, messages, tools, maxRounds,
+                readOnlyOnly, maxOutputTokens, verifyFinal, executionTranscript, files);
+            ToolExecutionTool.AddInstruction(messages, ToolExecutionTool.DelegationPrompt);
+            try
+            {
+                return await RunAsync(client, model, messages, new(StringComparer.Ordinal) { [ToolExecutionTool.Name] = executor },
+                    maxRounds, onContent, ct, false, maxOutputTokens, verifyFinal,
+                    new ToolLoopCapture(model), executor).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && executor.MayHaveExecutedTools && ex is not ToolRoundResponseFailedException)
+            {
+                // Outer streaming/fallback retries rebuild the conversation. Never let them replay delegated actions.
+                throw new ToolRoundResponseFailedException(ex);
+            }
+        }
         return await RunAsync(client, model, messages, tools, maxRounds, onContent, ct, readOnlyOnly, maxOutputTokens, verifyFinal)
             .ConfigureAwait(false);
     }
@@ -88,9 +107,11 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
     /// <summary>工具循环：按轮请求模型、执行工具，直到模型给出最终回答或达到轮数上限。</summary>
     internal async Task<string> RunAsync(OpenAiClient client, ModelEntry model, List<OpenAiMessage> messages,
         Dictionary<string, IChatTool> tools, int maxRounds, Func<string, Task>? onContent, CancellationToken ct,
-        bool readOnlyOnly, int? maxOutputTokens, Func<string, IReadOnlySet<string>, string?>? verifyFinal)
+        bool readOnlyOnly, int? maxOutputTokens, Func<string, IReadOnlySet<string>, string?>? verifyFinal,
+        ToolLoopCapture? capture = null, ToolExecutionTool? executor = null)
     {
-        maxRounds = Math.Clamp(maxRounds, 1, MaxRoundsLimit);
+        var unlimited = maxRounds == 0;
+        if (!unlimited) maxRounds = Math.Clamp(maxRounds, 1, MaxRoundsLimit);
         var options = ContextOptions;
         // 本轮工具记录从这里开始：之前是 system、历史和本次用户消息，清理和压缩都不碰它们。
         var loopStart = messages.Count;
@@ -112,9 +133,12 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                     request.Stream = false;
                     // Retry only this model request with the same tool-result transcript.
                     // After a partial stream use a buffered request, so no partial output is accepted.
-                    return onContent is not null && attempt == 1
+                    var response = onContent is not null && attempt == 1
                         ? await client.ChatWithToolsIncrementalAsync(model, request, text => onContent(visiblePrefix + text), ct).ConfigureAwait(false)
                         : await client.ChatWithToolsAsync(model, request, ct).ConfigureAwait(false);
+                    if (capture is not null && string.IsNullOrWhiteSpace(response.Content) && response.ToolCalls is not { Count: > 0 } &&
+                        !called.Overlaps(SilentActionTools)) throw new EmptyUpstreamResponseException();
+                    return response;
                 }
                 catch (UpstreamHttpException ex) when (request.ToolChoice is not null &&
                     (int)ex.StatusCode is 400 or 422 && ex.Message.Contains("tool_choice", StringComparison.OrdinalIgnoreCase))
@@ -124,7 +148,9 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                     request.Tools = null;
                     attempt--;
                 }
-                catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException && attempt < Math.Clamp(requestAttempts, 1, 5))
+                catch (Exception ex) when (!ct.IsCancellationRequested &&
+                    (ex is HttpRequestException or TaskCanceledException || capture is not null && ex is EmptyUpstreamResponseException) &&
+                    attempt < Math.Clamp(requestAttempts, 1, 5))
                 {
                     BotLog.Warning($"[AiChat] 本轮上游响应失败 ({(ex is IncompleteUpstreamResponseException ? ex.Message : ex.GetType().Name)})，保留工具结果重试 {attempt}/{Math.Clamp(requestAttempts, 1, 5)}；不重跑工具。");
                     await Task.Delay(Math.Clamp(retryDelayMs, 100, 10000) * attempt, ct).ConfigureAwait(false);
@@ -134,7 +160,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
             }
         }
         var hasTools = definitions.Count > 0;
-        for (var round = 0; round <= maxRounds; round++)
+        for (var round = 0; unlimited || round <= maxRounds; round++)
         {
             ct.ThrowIfCancellationRequested();
             // 达到轮次上限时用 tool_choice 禁用调用，同时保留工具定义和缓存前缀。
@@ -143,7 +169,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                 Model = model.Name,
                 Messages = messages,
                 Tools = hasTools ? definitions : null,
-                ToolChoice = hasTools && round == maxRounds ? "none" : null,
+                ToolChoice = hasTools && !unlimited && round == maxRounds ? "none" : null,
                 Stream = false,
                 MaxCompletionTokens = maxOutputTokens
             };
@@ -159,7 +185,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                     throw new EmptyUpstreamResponseException();
                 }
                 // 流式时文字已经发出，无法收回，只在非流式回复上核对。
-                if (!corrected && onContent is null && round < maxRounds &&
+                if (!corrected && onContent is null && (unlimited || round < maxRounds) &&
                     verifyFinal?.Invoke(response.Content, called) is { } correction)
                 {
                     corrected = true;
@@ -172,7 +198,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
             }
             if (onContent is not null && !string.IsNullOrEmpty(response.Content))
                 visiblePrefix += response.Content + "\n\n";
-            if (round == maxRounds)
+            if (!unlimited && round == maxRounds)
             {
                 foreach (var rejected in response.ToolCalls)
                     BotLog.Warning($"[AiChat] ToolUse 拒绝 {DescribeCall(rejected.Function?.Name ?? "", rejected.Id, model.Name, round + 1)} 原因=工具调用轮数达到上限");
@@ -189,26 +215,41 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                 return visiblePrefix + final.Content;
             }
 
-            messages.Add(new OpenAiMessage
+            var assistant = new OpenAiMessage
             {
                 Role = "assistant", Content = response.Content ?? "", ToolCalls = response.ToolCalls,
                 ReasoningContent = response.ReasoningContent
-            });
+            };
+            messages.Add(assistant);
+            capture?.Transcript.Add(ToolExecutionTool.Copy(assistant));
             foreach (var call in response.ToolCalls)
                 if (call.Function?.Name is { Length: > 0 } calledName) called.Add(calledName);
             var results = await ExecuteCallsAsync(response.ToolCalls, tools, calls, model.Name, round + 1, ct, readOnlyOnly).ConfigureAwait(false);
             messages.AddRange(results);
+            capture?.Transcript.AddRange(results.Select(message => ToolExecutionTool.Copy(message)));
+            capture?.CalledTools.UnionWith(response.ToolCalls.Where(call => tools.ContainsKey(call.Function?.Name ?? ""))
+                .Select(call => call.Function!.Name));
+            if (executor is not null) called.UnionWith(executor.CalledTools);
             foreach (var source in tools.Values.OfType<IToolAttachments>().Distinct())
-                AppendAttachments(messages, source.TakeAttachments());
+            {
+                var attachments = source.TakeAttachments();
+                if (capture is null) AppendAttachments(messages, attachments);
+                else
+                {
+                    capture.Attachments.AddRange(attachments.Select(message => ToolExecutionTool.Copy(message)));
+                    messages.AddRange(attachments.Select(message => ToolExecutionTool.Copy(message, capture.Model)));
+                }
+            }
 
             // 模型发过进度消息，说明它判断这是耗时任务：放宽本轮轮数上限。
-            if (!extended && options.Enabled && called.Contains(SendMessageTool.Name) && options.LongTaskMaxRounds > maxRounds)
+            if (!unlimited && !extended && options.Enabled && called.Contains(SendMessageTool.Name) && options.LongTaskMaxRounds > maxRounds)
             {
                 extended = true;
                 BotLog.Info($"[AiChat] 模型已告知用户这是耗时任务，本轮轮数上限 {maxRounds} → {options.LongTaskMaxRounds}。");
                 maxRounds = options.LongTaskMaxRounds;
             }
-            await ManageContextAsync(client, model, messages, loopStart, options, ct).ConfigureAwait(false);
+            // Delegation results are small; keep every already-sent parent message unchanged.
+            if (executor is null) await ManageContextAsync(client, model, messages, loopStart, options, ct).ConfigureAwait(false);
         }
         throw new InvalidOperationException("工具调用未返回最终回答。");
     }

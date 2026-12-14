@@ -45,7 +45,31 @@ static string Completion(string text) => JsonSerializer.Serialize(new
     choices = new[] { new { message = new { role = "assistant", content = text } } }
 });
 
+if (args.Contains("--plugin-files-offline")) { await PluginFilesChecks.RoundTripAndIsolationAsync(); return; }
+
+if (args.Contains("--execution-model-offline")) { await ToolExecutionChecks.RunAsync(); return; }
+
+if (args.Contains("--cache-stability-offline")) { await CacheStabilityChecks.RunAsync(); return; }
+
+if (args.Contains("--plugin-tools-offline")) { await PluginServiceChecks.RunAsync(); await PluginFilesChecks.RoundTripAndIsolationAsync(); return; }
+
+if (args.Contains("--playground-live")) { await PlaygroundLiveChecks.RunAsync(args); return; }
+
+if (args.Contains("--mcp-files-offline")) { await McpFilesChecks.RunAsync(); return; }
+
+if (args.Contains("--mcp-files-live")) { await McpFilesChecks.LiveSandboxAsync(args[^1]); return; }
+
+if (args.Contains("--mcp-offline")) { await McpChecks.RunAsync(); await McpLeaseChecks.RunAsync(); return; }
+
 if (args.Contains("--provider-models-offline")) { await ProviderModelChecks.RunAsync(); return; }
+
+if (args.Contains("--audio-input-offline")) { await AudioInputChecks.RunAsync(); return; }
+
+if (args.Contains("--audio-ffmpeg-offline")) { await AudioInputChecks.FfmpegConversionAsync(); return; }
+
+if (args.Contains("--video-input-offline")) { await VideoInputChecks.RunAsync(); return; }
+
+if (args.Contains("--media-input-live")) { await VideoInputChecks.LiveAsync(); return; }
 
 if (args.Contains("--proactive-judge-offline")) { await ProactiveJudgeChecks.RunAsync(); return; }
 
@@ -1489,6 +1513,7 @@ await DisabledToolCommandChecks.RunAsync();
     Console.WriteLine("PASS: tool-loaded images join the current user message");
 }
 await CacheStabilityChecks.RunAsync();
+await ToolExecutionChecks.RunAsync();
 await ConcurrentTurnChecks.RunAsync();
 await McpLeaseChecks.RunAsync();
 await NudgeReplyChecks.RunAsync();
@@ -1511,6 +1536,8 @@ await ImageResponseMemoryChecks.RunAsync();
 await ImageEditQuoteChecks.RunAsync();
 await IdentityScopeChecks.RunAsync();
 
+await PluginFilesChecks.RoundTripAndIsolationAsync();
+
 // Plugin tools: discovered through the ChatTools contract, called with the model's arguments and the conversation,
 // after-reply actions kept for after the text reply.
 {
@@ -1530,11 +1557,13 @@ await IdentityScopeChecks.RunAsync();
     ((TestProxy)(object)toolBot).Call = (method, _) => method.Name == "get_Services" ? services : throw new NotSupportedException(method.Name);
     var chat = new ChatToolContext("qq", "test", "Group", "g1", "m1", "u1", true, false);
 
-    var tools = PluginChatTool.Discover(toolBot, chat, new HashSet<string> { "web_fetch" }, []);
-    Check(tools is [{ Definition.Function.Name: "send_meme", SystemPrompt: "Use memes sparingly.", MaxCallsPerTurn: 1 }],
+    PluginToolEntry selectedTool = new() { ProviderId = "MemePlugin", Service = "chat.tool.send_meme", Name = "send_meme", AdminOnly = false,
+        Prompt = "Use memes sparingly." };
+    var tools = PluginChatTool.Discover(toolBot, chat, new HashSet<string> { "web_fetch" }, [selectedTool]);
+    Check(tools is [{ Definition.Function.Name: "send_meme", SystemPrompt: "Use memes sparingly.", MaxCallsPerTurn: int.MaxValue }],
         "Plugin tools must skip clashing, invalid and undescribed tools.");
     Check(tools[0].Definition.Function.Description == "[MemePlugin] Send a meme.", "Plugin tool descriptions name their provider.");
-    Check(PluginChatTool.Discover(toolBot, chat, new HashSet<string>(), ["SEND_MEME"]).All(tool => tool.Definition.Function.Name != "send_meme"),
+    Check(PluginChatTool.Discover(toolBot, chat, new HashSet<string>(), [selectedTool], disabled: ["SEND_MEME"]).All(tool => tool.Definition.Function.Name != "send_meme"),
         "Disabled plugin tools must not be offered.");
     var result = await tools[0].ExecuteAsync("""{"query":"猫"}""");
     Check(result == "selected" && services.LastCall is { Context.ChannelId: "g1", Context.IsGroup: true } &&

@@ -1,0 +1,10 @@
+__pycache__/
+config.json
+state/
+storage/
+storage.sparsebundle/
+*.log
+*.dll
+verification/
+verification.zip
+plugin-deployment.json

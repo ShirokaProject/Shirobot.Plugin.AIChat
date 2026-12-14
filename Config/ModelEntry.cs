@@ -48,6 +48,14 @@ public sealed class ModelEntry
     public string? ApiKey { get; set; }
     [ConfigField("关闭时过滤发送给该模型的图片内容。", Label = "支持图片输入")]
     public bool SupportsVision { get; set; } = true;
+    [ConfigField("是否向模型发送音频；不填写时仅 gemini- 开头的模型自动开启。需要上游支持 OpenAI input_audio。", Label = "支持音频输入")]
+    public bool? SupportsAudio { get; set; }
+
+    internal bool AcceptsAudio => SupportsAudio ?? Name.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase);
+    [ConfigField("是否向模型发送视频；不填写时仅 gemini- 开头的模型自动开启。需要上游支持 video_url。", Label = "支持视频输入")]
+    public bool? SupportsVideo { get; set; }
+
+    internal bool AcceptsVideo => SupportsVideo ?? Name.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase);
     [ConfigField("模型列表中展示的友好名称。", Label = "模型显示名称")]
     public string? DisplayName { get; set; }
 }

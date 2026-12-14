@@ -14,10 +14,13 @@ internal sealed class DownloadedFiles(Func<string> createDirectory)
     private long _bytes;
     private int _reserved;
 
+    internal IReadOnlyList<DownloadedFile> Catalog { get { lock (_gate) return _files.Values.Select(file => file.Info).ToArray(); } }
+
     internal async Task<DownloadedFile> SaveAsync(byte[] bytes, string mime, string name, CancellationToken ct)
     {
         var imageMime = MimeGuesser.SniffImageMime(bytes);
-        mime = imageMime ?? (mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ? "application/octet-stream" : mime);
+        var audioMime = MimeGuesser.SniffAudioMime(bytes);
+        mime = imageMime ?? audioMime ?? (mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) || mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ? "application/octet-stream" : mime);
         name = Path.GetFileName(name.Replace('\\', '/'));
         name = new string(name.Where(c => !char.IsControl(c)).Take(120).ToArray());
         if (name is "" or "." or "..") name = "download";

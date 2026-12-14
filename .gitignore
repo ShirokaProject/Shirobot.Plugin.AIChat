@@ -21,3 +21,5 @@ dev/*.txt
 dev/probe/
 
 .idea/
+
+.testagent/

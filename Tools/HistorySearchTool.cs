@@ -214,6 +214,8 @@ internal sealed class HistorySearchTool(ConversationStore store, ConversationKey
     {
         TextPart text when !ToolCallRecord.IsRecord(text.Text) => text.Text,
         ImagePart => "[图片]",
+        AudioPart audio => audio.Placeholder,
+        VideoPart => VideoPart.Placeholder,
         FileTextPart file => $"[文件 {file.Name}: {Truncate(file.Excerpt, 300)}]",
         FileMetaPart file => $"[文件 {file.Name}]",
         _ => ""

@@ -27,6 +27,7 @@ public sealed partial class AiChatPlugin
         "timer" => "定时提醒",
         "compact" => "历史压缩",
         "page_summary" => "网页摘要",
+        "tool_execution" => "工具执行",
         "memory_review" => "记忆整理",
         "plugin_api" => "其他插件",
         _ => purpose

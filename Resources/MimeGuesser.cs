@@ -2,6 +2,29 @@ namespace ShiroBot.AiChatPlugin.Resources;
 
 internal static class MimeGuesser
 {
+    public static string? SniffAudioMime(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length >= 12 && bytes[..4].SequenceEqual("RIFF"u8) && bytes.Slice(8, 4).SequenceEqual("WAVE"u8)) return "audio/wav";
+        if (bytes.StartsWith("ID3"u8) || bytes.Length >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe6) == 0xe2) return "audio/mpeg";
+        if (bytes.StartsWith("OggS"u8)) return "audio/ogg";
+        if (bytes.StartsWith("fLaC"u8)) return "audio/flac";
+        if (bytes.StartsWith("#!SILK_V3"u8) || bytes.Length > 1 && bytes[0] == 2 && bytes[1..].StartsWith("#!SILK_V3"u8)) return "audio/silk";
+        if (bytes.Length >= 12 && bytes.Slice(4, 4).SequenceEqual("ftyp"u8) && bytes.Slice(8, 4).SequenceEqual("M4A "u8)) return "audio/mp4";
+        return null;
+    }
+
+    public static bool IsVideoFile(string fileName) => Path.GetExtension(fileName).ToLowerInvariant()
+        is ".mp4" or ".m4v" or ".mov" or ".webm";
+
+    public static string? SniffVideoMime(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length >= 12 && bytes.Slice(4, 4).SequenceEqual("ftyp"u8))
+            return bytes.Slice(8, 4).SequenceEqual("qt  "u8) ? "video/quicktime" : "video/mp4";
+        if (bytes.Length >= 4 && bytes[..4].SequenceEqual(new byte[] { 0x1a, 0x45, 0xdf, 0xa3 }))
+            return "video/webm";
+        return null;
+    }
+
     private static readonly Dictionary<string, string> ExtToMime = new(StringComparer.OrdinalIgnoreCase)
     {
         [".png"] = "image/png",

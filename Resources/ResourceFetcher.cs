@@ -34,6 +34,15 @@ internal sealed class ResourceFetcher : IDisposable
     public async Task<(byte[] Bytes, string? ContentType)> DownloadTextFileAsync(string url, CancellationToken ct = default)
         => await DownloadAsync(url, _maxInlineTextBytes, ct).ConfigureAwait(false);
 
+    public Task<(byte[] Bytes, string? ContentType)> DownloadAudioAsync(string url, long maxBytes, CancellationToken ct)
+        => DownloadAsync(url, maxBytes, ct);
+
+    public Task<(byte[] Bytes, string? ContentType)> DownloadVideoAsync(string url, long maxBytes, CancellationToken ct)
+        => DownloadAsync(url, maxBytes, ct);
+
+    public Task<(byte[] Bytes, string? ContentType)> DownloadFileAsync(string url, long maxBytes, CancellationToken ct)
+        => DownloadAsync(url, maxBytes, ct);
+
     private async Task<(byte[] Bytes, string? ContentType)> DownloadAsync(string url, long maxBytes, CancellationToken ct = default)
     {
         try

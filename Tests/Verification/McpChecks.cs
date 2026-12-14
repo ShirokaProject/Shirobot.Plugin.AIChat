@@ -153,6 +153,17 @@ internal static class McpChecks
             admin = false;
             config.ToolUse.Mcp.AllowEveryone = true;
             Check(Allowed(), "allow_everyone must allow MCP tools for everyone.");
+            var serverRefusal = typeof(AiChatPlugin).GetMethod("McpServerRefusal", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            config.ToolUse.Mcp.Servers[0].AdminOnly = true;
+            Check(serverRefusal.Invoke(plugin, ["fake", message, null]) is string,
+                "Per-server admin_only must refuse ordinary users even when allow_everyone is enabled.");
+            Check(serverRefusal.Invoke(plugin, ["other", message, null]) is null,
+                "One server's admin_only must not change access to other servers.");
+            admin = true;
+            Check(serverRefusal.Invoke(plugin, ["fake", message, null]) is null,
+                "Administrators must retain access to admin-only servers.");
+            Check(serverRefusal.Invoke(plugin, ["fake", message, new ProactiveRequest("i:g", "")]) is string,
+                "Admin-only servers must still refuse proactive calls.");
             config.ToolUse.Enabled = false;
             Check(Count() == 0, "Disabling tool use must hide MCP tools.");
             Check(!new PluginConfig().ToolUse.Mcp.Enabled && !new PluginConfig().ToolUse.Mcp.AllowEveryone, "MCP must be off and admin-only by default.");

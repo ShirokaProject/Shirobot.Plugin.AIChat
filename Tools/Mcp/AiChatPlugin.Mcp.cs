@@ -44,13 +44,20 @@ public sealed partial class AiChatPlugin
     /// <param name="owner">本次请求来自谁（会话 + 用户）；独占服务换了使用者时会先清场。</param>
     /// <param name="notifyWaiting">独占服务被别的请求占用时，给用户发一条排队提示。</param>
     private (List<IChatTool> Tools, McpRequestLease? Lease) McpTools(string owner, Func<string, Task>? notifyWaiting = null)
+        => McpToolsWithFiles(owner, notifyWaiting, null);
+
+    private (List<IChatTool> Tools, McpRequestLease? Lease) McpToolsWithFiles(string owner, Func<string, Task>? notifyWaiting, McpFileBridge? files)
     {
         var config = _config.ToolUse.Mcp;
         if (_mcp is not { } hub || !_config.ToolUse.Enabled || !config.Enabled) return ([], null);
         var maxCalls = int.MaxValue;
         var lease = new McpRequestLease(hub, owner, notifyWaiting);
-        return (hub.Tools.Select(t => (IChatTool)new McpChatTool(hub, t.ToolName, t.Server, t.Tool, maxCalls, lease)).ToList(), lease);
+        return (hub.Tools.Select(t => (IChatTool)new McpChatTool(hub, t.ToolName, t.Server, t.Tool, maxCalls, lease, files)).ToList(), lease);
     }
+
+    private string? McpServerRefusal(string server, MessageEvent message, ProactiveRequest? proactive) =>
+        McpRefusal(message, proactive) ?? (_config.ToolUse.Mcp.Servers.Any(entry => entry.Name == server && entry.AdminOnly) && !Context.IsAdmin(message.Sender.Id)
+            ? "只有机器人所有者或管理员可以使用这个 MCP 服务。" : null);
 
     /// <summary>本次请求不能调用 MCP 工具的原因：主动插话从不允许；没有开启 allow_everyone 时只有管理员可以调用。</summary>
     private string? McpRefusal(MessageEvent message, ProactiveRequest? proactive) =>

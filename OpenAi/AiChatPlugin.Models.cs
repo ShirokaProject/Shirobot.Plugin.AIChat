@@ -6,6 +6,13 @@ namespace ShiroBot.AiChatPlugin;
 /// <summary>模型解析：按名称、provider 和候选列表查找模型。</summary>
 public sealed partial class AiChatPlugin
 {
+    private ModelEntry? ResolveExecutionModel()
+    {
+        var name = _config.ToolUse.ExecutionModel?.Trim();
+        if (!_config.ToolUse.Enabled || string.IsNullOrEmpty(name)) return null;
+        return ResolveModel(name) ?? throw new InvalidOperationException($"未找到工具执行模型 {name}，请检查 tool_use.execution_model。");
+    }
+
     private ModelEntry? ResolveModel(string name)
     {
         name = name.Trim();

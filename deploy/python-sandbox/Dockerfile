@@ -1,0 +1,6 @@
+ARG PYTHON_IMAGE=python:3.12-slim
+FROM ${PYTHON_IMAGE}
+COPY --chmod=644 runner.py /sandbox_runner.py
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /workspace
+CMD ["python", "-c", "import time; time.sleep(2147483647)"]

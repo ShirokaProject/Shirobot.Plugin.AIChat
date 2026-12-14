@@ -75,6 +75,12 @@ internal sealed record RequestShape(int Images, string ToolsHash, string[] Chain
                         images++;
                         builder.Append("[image:").Append(segment.ImageFilePath ?? segment.B64FilePath ?? segment.InlineBytes?.Length.ToString()).Append(']');
                     }
+                    else if (segment.Kind == SegmentKind.Audio)
+                        builder.Append("[audio:").Append(segment.AudioFormat).Append(':')
+                            .Append(segment.B64FilePath ?? segment.InlineBytes?.Length.ToString()).Append(']');
+                    else if (segment.Kind == SegmentKind.Video)
+                        builder.Append("[video:").Append(segment.Mime).Append(':')
+                            .Append(segment.B64FilePath ?? segment.InlineBytes?.Length.ToString()).Append(']');
                     else builder.Append(segment.Text);
                 }
                 break;

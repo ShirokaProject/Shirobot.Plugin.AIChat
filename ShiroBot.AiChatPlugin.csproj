@@ -19,6 +19,7 @@
         <Compile Remove="Tests/**/*.cs;dev/**/*.cs;scripts/**/*.cs" />
         <InternalsVisibleTo Include="ShiroBot.AiChatPlugin.Verification" />
         <PackageReference Include="ShiroBot.SDK" Version="$(ShiroBotSdkVersion)" />
+        <PackageReference Include="DrAbc.SilkCodec" Version="1.0.0" />
         <!-- Dashboard 自定义网页，按相对路径嵌入，资源名形如 web/skills/index.html -->
         <EmbeddedResource Include="Web/**/*" LogicalName="web/%(RecursiveDir)%(Filename)%(Extension)" />
     </ItemGroup>

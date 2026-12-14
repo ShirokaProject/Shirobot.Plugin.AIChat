@@ -180,7 +180,7 @@ public sealed partial class AiChatPlugin
         var fileTextCount = parts.Count(p => p is FileTextPart);
         var fileMetaCount = parts.Count(p => p is FileMetaPart);
         var textCount = parts.Count(p => p is TextPart);
-        BotLog.Info($"[AiChat] 收集结果: text={textCount} image={imgCount} fileText={fileTextCount} fileMeta={fileMetaCount}");
+        BotLog.Info($"[AiChat] 收集结果: text={textCount} image={imgCount} audio={parts.OfType<AudioPart>().Count()} video={parts.OfType<VideoPart>().Count()} fileText={fileTextCount} fileMeta={fileMetaCount}");
 
         if (parts.Count == 0)
         {
@@ -254,6 +254,12 @@ public sealed partial class AiChatPlugin
                 BotLog.Info($"[AiChat] 准备把 {imgCount} 张图片以 base64 形式发送给 {model.Name}。");
             }
 
+            // 模型不支持音频/视频时不报错：请求里只发占位（语音附带平台转写），和以前一样。
+            if (parts.OfType<AudioPart>().Any() && !model.AcceptsAudio)
+                BotLog.Info($"[AiChat] 模型 {model.Name} 未启用音频输入，语音将以占位文本发送。");
+            if (parts.OfType<VideoPart>().Any() && !model.AcceptsVideo)
+                BotLog.Info($"[AiChat] 模型 {model.Name} 未启用视频输入，视频将以占位文本发送。");
+
             await _globalConcurrency.WaitAsync(ct).ConfigureAwait(false);
             // 全局名额只在调用模型时占用；分条发送的等待只占本会话的锁，不拖慢其他群。
             var holdsGlobal = true;
@@ -268,6 +274,9 @@ public sealed partial class AiChatPlugin
                 var selfName = await ResolveSelfNameAsync(message).ConfigureAwait(false);
                 // 同一会话每次请求的工具列表和 system prompt 保持不变，上游的前缀缓存才能命中：
                 // 本次不允许使用的工具（主动插话、非管理员）仍然列出，调用时由 RefusedChatTool 拒绝。
+                var executionModelName = _config.ToolUse.ExecutionModel?.Trim();
+                var executionModel = _config.ToolUse.Enabled && !string.IsNullOrEmpty(executionModelName)
+                    ? ResolveModel(executionModelName) : null;
                 using var timer = _config.ToolUse.Enabled && _config.ToolUse.TimerTool.Enabled
                     ? new TimerTool(_timerScheduler, _config.ToolUse.TimerTool, message) : null;
                 using var memoryTool = convo is not null && _config.ToolUse.Enabled && _config.ToolUse.Memory.Enabled
@@ -276,7 +285,10 @@ public sealed partial class AiChatPlugin
                 using var historySearch = convo is not null && _config.ToolUse.Enabled && _config.History.ArchiveCompacted
                     ? new HistorySearchTool(_conversations, key, _config.History.ArchiveSearchMaxResults, _config.History.ArchiveSearchMaxChars) : null;
                 // 浏览器等独占 MCP 服务：本次请求第一次调用时取得独占权，请求结束（这个 using 作用域）时归还。
-                var (mcpTools, mcpLeaseOwned) = McpTools($"{key}|{SenderId(message)}", text => ReplyAsync(message, isGroup, text));
+                var downloads = new DownloadedFiles(() => Context.CreateTempDirectory(TimeSpan.FromHours(1)).Path);
+                using var mcpFiles = _config.ToolUse.Enabled && _config.ToolUse.Mcp.Enabled
+                    ? new McpFileBridge(downloads, _config.ToolUse.Mcp, $"{key}|{SenderId(message)}", model.SupportsVision || executionModel?.SupportsVision == true) : null;
+                var (mcpTools, mcpLeaseOwned) = McpToolsWithFiles($"{key}|{SenderId(message)}", text => ReplyAsync(message, isGroup, text), mcpFiles);
                 using var mcpLease = mcpLeaseOwned;
                 var replyStyle = _config.Behaviour.ReplyStyle();
                 var replyModes = replyStyle != "answer";
@@ -292,10 +304,9 @@ public sealed partial class AiChatPlugin
                     "\n当前会话历史图片（1 为最近一张，只能引用这些编号）：\n" +
                     string.Join("\n", historyImages.Select((item, index) => $"{index + 1}: {item.Turn.Role}, {item.Turn.Timestamp}, " +
                         string.Join(" ", item.Turn.Parts.OfType<TextPart>().Select(text => text.Text)).Take(160).Aggregate("", (a, ch) => a + ch)));
-                var downloads = new DownloadedFiles(() => Context.CreateTempDirectory(TimeSpan.FromHours(1)).Path);
                 using var downloadFetch = _config.ToolUse.Enabled && _config.ToolUse.HttpFetch.Enabled
                     ? new HttpFetchTool(_config.ToolUse.HttpFetch, SummarizeFetchedPageAsync, downloads: downloads, proxy: _config.Network.HttpProxy, env: CurrentSkillEnv) : null;
-                using var sendFile = !_config.ToolUse.Enabled || (!_config.ToolUse.HttpFetch.Enabled && !_config.ToolUse.ConversationTools) ? null : new SendDownloadedFileTool(downloads, async (file, asImage, token) =>
+                using var sendFile = !_config.ToolUse.Enabled || (!_config.ToolUse.HttpFetch.Enabled && !_config.ToolUse.ConversationTools && !_config.ToolUse.Mcp.Enabled && !_config.ToolUse.PluginTools.Enabled) ? null : new SendDownloadedFileTool(downloads, async (file, asImage, token) =>
                 {
                     token.ThrowIfCancellationRequested();
                     var uri = new Uri(Path.GetFullPath(file.Path)).AbsoluteUri;
@@ -304,7 +315,29 @@ public sealed partial class AiChatPlugin
                         : new FileSegment(uri) { FileName = file.Info.file_name, FileSize = file.Info.bytes };
                     var result = await Context.Message.SendMessageAsync(message.Channel, [segment], token).ConfigureAwait(false);
                     return result.IsSuccess ? "File sent successfully." : "File send failed. Do not claim delivery succeeded.";
+                }, async (file, token) =>
+                {
+                    var uri = new Uri(Path.GetFullPath(file.Path)).AbsoluteUri;
+                    var result = await Context.Message.SendMessageAsync(message.Channel, [new AudioSegment(uri) { FileName = file.Info.file_name }], token).ConfigureAwait(false);
+                    return result.IsSuccess ? "File sent successfully." : "Audio send failed. Use as_audio=false to send a file attachment; do not claim delivery succeeded.";
                 });
+                var inputFileResults = new Dictionary<string, string>(StringComparer.Ordinal);
+                using var inputFiles = !_config.ToolUse.Enabled || (!_config.ToolUse.Mcp.Enabled && !_config.ToolUse.PluginTools.Enabled) ? null : new GetInputFilesTool(async (messageId, token) =>
+                {
+                    messageId = string.IsNullOrWhiteSpace(messageId) ? message.MessageId : messageId;
+                    if (inputFileResults.TryGetValue(messageId, out var cached)) return cached;
+                    var source = messageId == message.MessageId ? message : await Context.Message.GetMessageAsync(message.Channel, messageId, token).ConfigureAwait(false);
+                    if (source is null || source.Channel.Id != message.Channel.Id || source.Channel.Type != message.Channel.Type || source.Platform != message.Platform || source.InstanceId != message.InstanceId || source.MessageId != messageId)
+                        return "Message not found in the current conversation.";
+                    var before = downloads.Catalog.Select(file => file.file_id).ToHashSet(StringComparer.Ordinal);
+                    var collected = await new ResourceCollector(Context, _fetcher, _cache, _config.Resources, downloads).CollectAsync(source, token).ConfigureAwait(false);
+                    var result = PluginJson.Serialize(new { files = downloads.Catalog.Where(file => !before.Contains(file.file_id)),
+                        errors = collected.OfType<TextPart>().Where(part => part.Text.Contains("失败", StringComparison.Ordinal) || part.Text.Contains("限制", StringComparison.Ordinal)).Select(part => part.Text) });
+                    inputFileResults[messageId] = result;
+                    return result;
+                });
+                using var uploadFile = mcpFiles is null || !_config.ToolUse.Mcp.Servers.Any(server => server.Enabled && !string.IsNullOrWhiteSpace(server.FileTransferUrl))
+                    ? null : new McpUploadFileTool(mcpFiles, server => McpServerRefusal(server, message, proactive));
                 // 生成的文本文件只能交给 send_file 发出，没有 send_file 时也不提供。
                 using var createFile = sendFile is null ? null : new CreateTextFileTool(downloads);
                 using var conversationSet = _config.ToolUse.Enabled && _config.ToolUse.ConversationTools
@@ -315,8 +348,8 @@ public sealed partial class AiChatPlugin
                 using var reactMessage = conversationSet?.React;
                 using var imageTool = _config.ToolUse.Enabled && _config.ToolUse.ImageGen.Enabled
                     ? CreateImageGenerationTool(message, historyImages.Select(item => item.Image).ToArray(), imageCatalog, convo?.Key, downloads) : null;
-                IChatTool[] builtIn = [.. new IChatTool?[] { timer, memoryTool, historySearch, imageTool, sendFile, createFile, downloadFetch, mentionUser, pokeUser, reactMessage }.OfType<IChatTool>(), .. conversationReads, .. mcpTools];
-                var pluginTools = PluginToolsFor(message, proactive, builtIn);
+                IChatTool[] builtIn = [.. new IChatTool?[] { timer, memoryTool, historySearch, imageTool, sendFile, createFile, downloadFetch, mentionUser, pokeUser, reactMessage, inputFiles, uploadFile }.OfType<IChatTool>(), .. conversationReads, .. mcpTools];
+                var pluginTools = PluginToolsFor(message, proactive, builtIn, new PluginFileBridge(downloads, model.SupportsVision || executionModel?.SupportsVision == true));
                 var toolImages = parts.OfType<ImagePart>().Concat(historyImages.Select(item => item.Image)).Distinct().Take(8).ToArray();
                 foreach (var tool in pluginTools)
                 {
@@ -337,7 +370,8 @@ public sealed partial class AiChatPlugin
                     .. new[] { RefusedChatTool.Wrap(sendMessage, proactiveRefusal), RefusedChatTool.Wrap(timer, proactiveRefusal), memoryTool, historySearch, RefusedChatTool.Wrap(imageTool, proactiveRefusal), downloadFetch, RefusedChatTool.Wrap(sendFile, proactiveRefusal), RefusedChatTool.Wrap(createFile, proactiveRefusal) }.OfType<IChatTool>(),
                     .. conversationReads,
                     .. new[] { RefusedChatTool.Wrap(mentionUser, proactiveRefusal), RefusedChatTool.Wrap(pokeUser, proactiveRefusal), RefusedChatTool.Wrap(reactMessage, proactiveRefusal) }.OfType<IChatTool>(),
-                    .. mcpTools.Select(tool => RefusedChatTool.Wrap(tool, McpRefusal(message, proactive))!),
+                    .. new[] { RefusedChatTool.Wrap(inputFiles, proactiveRefusal), RefusedChatTool.Wrap(uploadFile, proactiveRefusal) }.OfType<IChatTool>(),
+                    .. mcpTools.Select(tool => RefusedChatTool.Wrap(tool, McpServerRefusal(((McpChatTool)tool).Server, message, proactive))!),
                     .. pluginTools.Select(tool => RefusedChatTool.Wrap(tool, pluginRefusal)!)
                 ];
                 var contextualTools = contextual.Length > 0 ? contextual : null;
@@ -362,6 +396,8 @@ public sealed partial class AiChatPlugin
                 if (pokeUser is not null) systemPrompt += "\n" + pokeUser.SystemPrompt;
                 if (reactMessage is not null) systemPrompt += "\n" + reactMessage.SystemPrompt;
                 if (sendFile is not null) systemPrompt += "\n" + sendFile.SystemPrompt;
+                if (inputFiles is not null) systemPrompt += "\n" + inputFiles.SystemPrompt;
+                if (uploadFile is not null) systemPrompt += "\n" + uploadFile.SystemPrompt;
                 if (imageTool is not null) systemPrompt += "\n" + imageTool.SystemPrompt;
                 if (timer is not null) systemPrompt += "\n" + timer.SystemPrompt;
                 if (sendMessage is not null) systemPrompt += "\n" + sendMessage.SystemPrompt;
@@ -454,6 +490,7 @@ public sealed partial class AiChatPlugin
                 string assistantText;
                 // 工具循环会把本轮的 tool_calls 和结果追加到消息列表；回复后据此写一条程序记录进历史。
                 List<OpenAiMessage>? toolTranscript = null;
+                List<OpenAiMessage>? executionTranscript = null;
                 var toolTranscriptStart = 0;
                 // 回复声称已生图/设提醒/改记忆本却没调用对应工具时，要求模型重来一次；只核对本轮真正可用的工具。
                 var claimTools = new HashSet<string>(StringComparer.Ordinal);
@@ -466,11 +503,14 @@ public sealed partial class AiChatPlugin
                 using var usageScope = UsageScope.Begin(UsageSource(key), proactive is null ? "chat" : "proactive");
                 try
                 {
+                    // A configured but unresolved executor is a configuration error, never a silent direct-tool fallback.
+                    if (_config.ToolUse.Enabled && !string.IsNullOrEmpty(executionModelName) && executionModel is null)
+                        throw new InvalidOperationException($"未找到工具执行模型 {executionModelName}，请检查 tool_use.execution_model。");
                     var hasImageInCurrent = parts.Any(p => p is ImagePart);
                     var requestHistory = convo?.Turns ?? [];
                     BotLog.Info($"[AiChat] 请求 {GetModelDisplayId(model)}: 历史 {requestHistory.Count} turns, " +
                         $"历史摘要 {convo?.Summary?.Length ?? 0} 字, 估算 {EstimateRequestTokens(systemPrompt, requestHistory, userTurn, requestExtras)} tokens");
-                    if (hasImageInCurrent && !_tools.HasTools && contextualTools is null)
+                    if (hasImageInCurrent && !parts.Any(p => p is AudioPart or VideoPart) && !_tools.HasTools && contextualTools is null)
                     {
                         assistantText = await ExecuteWithRetryAsync(() =>
                             ExecuteReplyAttemptAsync(delivery, onContent =>
@@ -487,13 +527,15 @@ public sealed partial class AiChatPlugin
                                 timer?.ResetAttempt();
                                 // 每次尝试都重建消息，避免重试/回退带入上次的 tool_calls。
                                 var messages = BuildOpenAiMessages(systemPrompt, requestHistory, userTurn, requestExtras,
-                                    requestModel.SupportsVision);
+                                    requestModel.SupportsVision, requestModel.AcceptsAudio, requestModel.AcceptsVideo);
                                 if (_tools.HasTools || contextualTools is not null)
                                 {
                                     toolTranscript = messages;
                                     toolTranscriptStart = messages.Count;
+                                    executionTranscript = executionModel is null ? null : [];
                                     return _tools.ChatAsync(_openAi, requestModel, messages, _config.ToolUse.MaxRounds, onContent, ct,
-                                        contextualTools, maxOutputTokens: _config.Default.OutputTokenLimit(), verifyFinal: verifyClaims);
+                                        contextualTools, maxOutputTokens: _config.Default.OutputTokenLimit(), verifyFinal: verifyClaims,
+                                        executionModel: executionModel, executionTranscript: executionTranscript, files: downloads);
                                 }
                                 var request = new OpenAiChatRequest
                                 {
@@ -636,7 +678,7 @@ public sealed partial class AiChatPlugin
                 if (convo is not null)
                 {
                     // 工具调用本身不进历史；只存文字时模型会模仿“已提交”之类的说法而不调用工具，所以附上实际执行记录。
-                    var toolRecord = toolTranscript is null ? "" : ToolCallRecord.Describe(toolTranscript.Skip(toolTranscriptStart).ToList(),
+                    var toolRecord = toolTranscript is null ? "" : ToolCallRecord.Describe(executionTranscript ?? toolTranscript.Skip(toolTranscriptStart).ToList(),
                         _tools.ReadOnlyNames(contextualTools));
                     var assistantTurn = new ChatTurn(
                         "assistant",

@@ -157,6 +157,18 @@ public sealed class HistorySection
 
 public sealed class ResourcesSection
 {
+    [ConfigField("语音下载及转换后的单条音频大小上限。", Label = "单条音频大小上限（字节）", Min = 1024)]
+    public long MaxAudioBytes { get; set; } = 10 * 1024 * 1024;
+
+    [ConfigField("SILK 解码或 FFmpeg 转换允许的最长时长。", Label = "音频转换时长上限（秒）", Min = 1, Max = 600)]
+    public int MaxAudioSeconds { get; set; } = 180;
+
+    [ConfigField("OGG、M4A 等音频转 WAV 使用的 FFmpeg 路径；WAV、MP3 和 QQ SILK 不需要 FFmpeg。", Label = "音频 FFmpeg 路径")]
+    public string AudioFfmpegPath { get; set; } = "ffmpeg";
+
+    [ConfigField("下载并上传给模型的单条视频大小上限。", Label = "单条视频大小上限（字节）", Min = 1024)]
+    public long MaxVideoBytes { get; set; } = 16 * 1024 * 1024;
+
     /// <summary>单张图片最大字节，超出会被丢弃。</summary>
     [ConfigField("超过大小上限的图片将被丢弃。", Label = "单张图片大小上限（字节）", Min = 1)]
     public long MaxImageBytes { get; set; } = 8 * 1024 * 1024;
@@ -292,8 +304,10 @@ public sealed class ToolUseSection
 {
     [ConfigField("关闭后不向模型发送任何工具定义及工具提示词。", Label = "启用工具调用")]
     public bool Enabled { get; set; } = true;
-    /// <summary>每次请求最多允许的工具调用轮数（1-30），之后要求模型给出最终回答。</summary>
-    [ConfigField("所有工具共用的调用轮数。先读首页再读详情页需要多轮；同一轮可调用多个工具；所有工具统一受此轮数限制，达到后要求模型输出最终回答。每多一轮都会把本轮已有的上下文和工具结果再发送一次。", Label = "工具调用轮数上限", Min = 1, Max = 30)]
+    [ConfigField("可选的工具执行模型，填写已注册模型名或 provider-model。留空保持当前聊天模型直接调用工具；填写后由聊天模型委派任务，执行模型独立操作工具并返回结果，再由原聊天模型回答。", Label = "工具执行模型")]
+    public string ExecutionModel { get; set; } = "";
+    /// <summary>每次请求的工具调用轮数上限；0 表示不限。</summary>
+    [ConfigField("0 表示不限轮次，直到任务完成或取消；1–30 表示所有工具共用的轮数上限。同一轮可调用多个工具。", Label = "工具调用轮数上限（0 不限）", Min = 0, Max = 30)]
     public int MaxRounds { get; set; } = 8;
     [ConfigField("同一轮可安全并发的工具调用上限；搜索、网页读取、技能加载可以重叠，修改状态的工具按顺序执行。设为 1 时串行。", Label = "工具并发数", Min = 1, Max = 16)]
     public int MaxParallelCalls { get; set; } = 4;
@@ -310,7 +324,7 @@ public sealed class ToolUseSection
     public TimerToolSection TimerTool { get; set; } = new();
     [ConfigField("让模型自主维护每个会话的记忆本，可选每日自动整理。", Label = "记忆本工具")]
     public MemoryToolSection Memory { get; set; } = new();
-    [ConfigField("其他插件以 chat.tool.* 提供的工具，例如 MemePlugin 的发表情；需要宿主 1.0.3。", Label = "插件工具")]
+    [ConfigField("在插件工具页面手动接入其他插件的服务；未登记的接口不会交给模型。", Label = "插件工具")]
     public PluginToolSection PluginTools { get; set; } = new();
     [ConfigField("⚠️ 让模型调用本机或远程的 MCP 服务，有安全风险，默认关闭。", Label = "MCP 工具")]
     public McpSection Mcp { get; set; } = new();
@@ -348,7 +362,7 @@ public sealed class PluginApiSection
 
 public sealed class PluginToolSection
 {
-    [ConfigField("向模型提供其他插件注册的工具；对应插件未加载时自动跳过，卸载或更新它们不影响 AIChat。", Label = "启用插件工具")]
+    [ConfigField("向模型提供手动登记的插件服务；在插件工具页面选择接口，未登记和新发现的接口默认不启用。", Label = "启用插件工具")]
     public bool Enabled { get; set; } = true;
 
     [ConfigField("主动插话时是否也提供插件工具；默认关闭，避免刷屏。", Label = "主动回复可用")]
@@ -356,6 +370,22 @@ public sealed class PluginToolSection
 
     [ConfigField("不提供给模型的插件工具名称，例如 send_meme。", Label = "禁用的工具")]
     public List<string> Disabled { get; set; } = [];
+
+    [ConfigField("显式接入的接口，按提供方插件 ID 和完整服务名绑定。也可在插件工具页面维护。", Label = "已接入接口")]
+    public List<PluginToolEntry> Entries { get; set; } = [];
+}
+
+public sealed class PluginToolEntry
+{
+    public string ProviderId { get; set; } = "";
+    public string Service { get; set; } = "";
+    public string Name { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+    public bool AdminOnly { get; set; } = true;
+    public string Description { get; set; } = "";
+    public string Parameters { get; set; } = "";
+    public string Prompt { get; set; } = "";
+    public bool AllowProactive { get; set; }
 }
 
 public sealed class McpSection
@@ -390,6 +420,10 @@ public sealed class McpServerEntry
     public string Url { get; set; } = "";
     [ConfigField("HTTP 请求头，每项写成 \"Name: value\"，例如 \"Authorization: Bearer xxx\"。", Label = "请求头")]
     public string[] Headers { get; set; } = [];
+    [ConfigField("可选的 AIChat 文件传输接口，例如 http://127.0.0.1:17863/files；使用同一组请求头认证。开启后自动传递会话标识，并可上传本轮附件及取回 MCP 文件。", Label = "文件传输接口")]
+    public string FileTransferUrl { get; set; } = "";
+    [ConfigField("仅允许机器人所有者或管理员调用这个服务，即使 MCP 全局允许所有人使用。", Label = "仅管理员")]
+    public bool AdminOnly { get; set; }
     [ConfigField("只向模型提供这些工具（MCP 原始工具名）；留空提供全部。建议只放只读工具。", Label = "允许的工具")]
     public string[] AllowedTools { get; set; } = [];
     [ConfigField("独占使用：一个请求第一次调用这个服务的工具后，独占它直到请求结束，其他请求排队，适合浏览器这类有状态的服务；换了人或会话时先关掉多余标签页、回到空白页。auto 表示服务提供 browser_ 开头的工具时开启。", Label = "独占使用", Options = ["auto", "on", "off"])]

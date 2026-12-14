@@ -16,7 +16,8 @@ internal sealed class ResourceCollector(
     IBotContext bot,
     ResourceFetcher fetcher,
     ResourceCache cache,
-    ResourcesSection config)
+    ResourcesSection config,
+    DownloadedFiles? downloads = null)
 {
     public Task<List<ChatPart>> CollectAsync(MessageEvent message, CancellationToken ct = default)
         => CollectSegmentsAsync(message.Segments, message, depth: 0, ct);
@@ -87,12 +88,14 @@ internal sealed class ResourceCollector(
                     textBuf.Append($"[表情:{face.Name ?? face.Id}]");
                     break;
 
-                case VideoSegment:
-                    textBuf.Append("[视频]");
+                case VideoSegment video:
+                    FlushText(textBuf, parts);
+                    parts.Add(await TryDownloadVideoAsync(video, ct).ConfigureAwait(false));
                     break;
 
-                case AudioSegment:
-                    textBuf.Append("[语音]");
+                case AudioSegment audio:
+                    FlushText(textBuf, parts);
+                    parts.Add(await TryDownloadAudioAsync(audio, ct).ConfigureAwait(false));
                     break;
 
                 case RawSegment raw:
@@ -116,6 +119,16 @@ internal sealed class ResourceCollector(
     {
         switch (raw.Payload)
         {
+            case QIncomingVideo video:
+                FlushText(textBuf, parts);
+                parts.Add(await TryDownloadVideoAsync(new VideoSegment(video.TempUrl)
+                    { ResourceId = video.ResourceId }, ct).ConfigureAwait(false));
+                break;
+            case QIncomingRecord record:
+                FlushText(textBuf, parts);
+                parts.Add(await TryDownloadAudioAsync(new AudioSegment(record.TempUrl)
+                    { ResourceId = record.ResourceId, Duration = record.Duration }, ct).ConfigureAwait(false));
+                break;
             case QIncomingForward forward when depth < config.RecursiveDepth:
                 FlushText(textBuf, parts);
                 var nested = await ExpandForwardAsync(forward, context, depth + 1, ct).ConfigureAwait(false);
@@ -208,6 +221,7 @@ internal sealed class ResourceCollector(
             var fallbackExt = TryParseExtensionFromUrl(url);
             var mime = MimeGuesser.ResolveImageMime(bytes, contentType, fallbackExt);
             var ext = MimeGuesser.ExtensionForMime(mime);
+            if (downloads is not null) await downloads.SaveAsync(bytes, mime, "image" + ext, ct).ConfigureAwait(false);
             var path = await cache.StoreAsync(bytes, ext, mime).ConfigureAwait(false);
 
             // 即使缓存写入失败 (path 为 null)，也把字节内联起来，保证本轮请求仍然能把图片发出去。
@@ -235,14 +249,112 @@ internal sealed class ResourceCollector(
         }
     }
 
+    private async Task<ChatPart> TryDownloadAudioAsync(AudioSegment audio, CancellationToken ct)
+    {
+        try
+        {
+            var url = audio.Uri;
+            if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(audio.ResourceId))
+                url = await bot.Message.GetResourceUrlAsync(audio.ResourceId).WaitAsync(ct).ConfigureAwait(false);
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+                throw new InvalidDataException("无法获取语音下载地址");
+            var (bytes, _) = await fetcher.DownloadAudioAsync(url, config.MaxAudioBytes, ct).ConfigureAwait(false);
+            var normalized = await AudioInput.NormalizeAsync(bytes, config, ct).ConfigureAwait(false);
+            var mime = normalized.Format == "mp3" ? "audio/mpeg" : "audio/wav";
+            if (downloads is not null) await downloads.SaveAsync(normalized.Bytes, mime, "audio." + normalized.Format, ct).ConfigureAwait(false);
+            var path = await cache.StoreAsync(normalized.Bytes, "." + normalized.Format, mime).ConfigureAwait(false);
+            return new AudioPart(path, normalized.Format, normalized.Bytes.Length, audio.Transcript,
+                path is null ? normalized.Bytes : null);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            BotLog.Warning($"[AiChat] 读取语音失败: {ex.Message}");
+            var transcript = string.IsNullOrWhiteSpace(audio.Transcript) ? "" : $"；平台转写：{audio.Transcript}";
+            return new TextPart($"[语音读取失败：{ex.Message}{transcript}]");
+        }
+    }
+
+    private async Task<ChatPart> TryDownloadVideoAsync(VideoSegment video, CancellationToken ct)
+    {
+        try
+        {
+            var url = video.Uri;
+            if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(video.ResourceId))
+                url = await bot.Message.GetResourceUrlAsync(video.ResourceId).WaitAsync(ct).ConfigureAwait(false);
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+                throw new InvalidDataException("无法获取视频下载地址");
+            var (bytes, _) = await fetcher.DownloadVideoAsync(url, config.MaxVideoBytes, ct).ConfigureAwait(false);
+            var mime = MimeGuesser.SniffVideoMime(bytes) ?? throw new InvalidDataException("视频为空、损坏或格式不支持；支持 MP4、MOV、WebM");
+            var extension = mime switch { "video/webm" => ".webm", "video/quicktime" => ".mov", _ => ".mp4" };
+            if (downloads is not null) await downloads.SaveAsync(bytes, mime, "video" + extension, ct).ConfigureAwait(false);
+            var path = await cache.StoreAsync(bytes, extension, mime).ConfigureAwait(false);
+            return new VideoPart(path, mime, bytes.Length, path is null ? bytes : null);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            BotLog.Warning($"[AiChat] 读取视频失败: {ex.Message}");
+            return new TextPart($"[视频读取失败：{ex.Message}]");
+        }
+    }
+
     private async Task<ChatPart?> TryDownloadFileAsync(
         FileSegment file,
         MessageEvent context,
         CancellationToken ct,
         string? fileHash = null)
     {
-        var fileName = file.FileName ?? "unknown";
+        var fileName = file.FileName;
+        if (string.IsNullOrWhiteSpace(fileName) && Uri.TryCreate(file.Uri, UriKind.Absolute, out var fileUri))
+            fileName = Uri.UnescapeDataString(Path.GetFileName(fileUri.AbsolutePath));
+        if (string.IsNullOrWhiteSpace(fileName)) fileName = "unknown";
         var fileSize = file.FileSize ?? 0;
+
+        // Explicit attachment retrieval for scripts preserves the original bytes, including binary documents.
+        if (downloads is not null)
+        {
+            try
+            {
+                if (fileSize > Tools.Mcp.McpFileBridge.MaxFileBytes) return new TextPart($"[文件 {fileName} 超出 80 MiB 传输限制]");
+                var url = await ResolveFileDownloadUrlAsync(file, context, fileHash).WaitAsync(ct).ConfigureAwait(false);
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var parsed) || parsed.Scheme is not ("http" or "https"))
+                    return new TextPart($"[文件 {fileName} 无法获取下载地址]");
+                var (bytes, mime) = await fetcher.DownloadFileAsync(url!, Tools.Mcp.McpFileBridge.MaxFileBytes, ct).ConfigureAwait(false);
+                await downloads.SaveAsync(bytes, mime ?? "application/octet-stream", fileName, ct).ConfigureAwait(false);
+                return new FileMetaPart(fileName, bytes.Length, null);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            { return new TextPart($"[文件 {fileName} 读取失败：{ex.Message}]"); }
+        }
+
+        if (MimeGuesser.IsVideoFile(fileName))
+        {
+            if (fileSize > config.MaxVideoBytes) return new TextPart($"[视频文件 {fileName} 超出大小限制]");
+            try
+            {
+                var videoUrl = await ResolveFileDownloadUrlAsync(file, context, fileHash).WaitAsync(ct).ConfigureAwait(false);
+                return await TryDownloadVideoAsync(new VideoSegment(videoUrl ?? ""), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                BotLog.Warning($"[AiChat] 获取视频文件失败: {ex.Message}");
+                return new TextPart($"[视频文件 {fileName} 读取失败]");
+            }
+        }
+
+        if (Path.GetExtension(fileName).ToLowerInvariant() is ".wav" or ".mp3" or ".ogg" or ".opus" or ".m4a" or ".aac" or ".flac" or ".aiff" or ".amr" or ".silk")
+        {
+            if (fileSize > config.MaxAudioBytes) return new TextPart($"[音频文件 {fileName} 超出大小限制]");
+            try
+            {
+                var audioUrl = await ResolveFileDownloadUrlAsync(file, context, fileHash).WaitAsync(ct).ConfigureAwait(false);
+                return await TryDownloadAudioAsync(new AudioSegment(audioUrl ?? ""), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                BotLog.Warning($"[AiChat] 获取音频文件失败: {ex.Message}");
+                return new TextPart($"[音频文件 {fileName} 读取失败]");
+            }
+        }
 
         // 仅当扩展名属于文本类、且大小符合限制时才尝试下载并读入正文。
         var isLikelyText = MimeGuesser.IsLikelyTextExtension(fileName, config.InlineTextExtensions);
@@ -301,7 +413,7 @@ internal sealed class ResourceCollector(
         var qqFile = bot.GetAdapterExtension<IQFileApi>();
         if (qqFile is null)
         {
-            return null;
+            return await bot.Message.GetResourceUrlAsync(file.ResourceId).ConfigureAwait(false);
         }
 
         var peerId = context.Channel.Id;
@@ -466,11 +578,15 @@ internal sealed class ResourceCollector(
                 case QIncomingFace face:
                     textBuf.Append($"[表情:{face.FaceId}]");
                     break;
-                case QIncomingVideo:
-                    textBuf.Append("[视频]");
+                case QIncomingVideo video:
+                    FlushText(textBuf, parts);
+                    parts.Add(await TryDownloadVideoAsync(new VideoSegment(video.TempUrl)
+                        { ResourceId = video.ResourceId }, ct).ConfigureAwait(false));
                     break;
-                case QIncomingRecord:
-                    textBuf.Append("[语音]");
+                case QIncomingRecord record:
+                    FlushText(textBuf, parts);
+                    parts.Add(await TryDownloadAudioAsync(new AudioSegment(record.TempUrl)
+                        { ResourceId = record.ResourceId, Duration = record.Duration }, ct).ConfigureAwait(false));
                     break;
                 case QIncomingForward forward:
                     FlushText(textBuf, parts);

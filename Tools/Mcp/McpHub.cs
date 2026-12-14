@@ -67,6 +67,13 @@ internal sealed class McpServerConnection : IAsyncDisposable
         return FormatResult(result, maxChars);
     }
 
+    public Task<JsonNode?> CallResultAsync(string name, JsonObject arguments, TimeSpan timeout, JsonObject? metadata, CancellationToken ct)
+    {
+        var parameters = new JsonObject { ["name"] = name, ["arguments"] = arguments.DeepClone() };
+        if (metadata is not null) parameters["_meta"] = metadata.DeepClone();
+        return RequestAsync("tools/call", parameters, timeout, ct);
+    }
+
     /// <summary>把 tools/call 的结果转成给模型看的文字：文本原样保留，图片等资源只保留类型。</summary>
     internal static string FormatResult(JsonNode? result, int maxChars)
     {
@@ -221,6 +228,14 @@ internal sealed class McpHub : IAsyncDisposable
         if (!connection.Tools.Any(tool => tool.Name == toolName))
             throw new McpException($"MCP 服务 {serverName} 已不提供工具 {toolName}。");
         return await connection.CallToolAsync(toolName, arguments, Timeout, Math.Clamp(_config.MaxResultChars, 500, 100_000), ct).ConfigureAwait(false);
+    }
+
+    public async Task<JsonNode?> CallResultAsync(string serverName, string toolName, JsonObject arguments, JsonObject? metadata, CancellationToken ct)
+    {
+        var server = _servers.FirstOrDefault(s => s.Entry.Name == serverName) ?? throw new McpException($"MCP 服务 {serverName} 不存在。");
+        var connection = await EnsureConnectedAsync(server, ct).ConfigureAwait(false) ?? throw new McpException(server.Status);
+        if (!Tools.Any(tool => tool.Server == serverName && tool.Tool.Name == toolName)) throw new McpException("MCP tool is not allowed.");
+        return await connection.CallResultAsync(toolName, arguments, Timeout, metadata, ct).ConfigureAwait(false);
     }
 
     /// <summary>

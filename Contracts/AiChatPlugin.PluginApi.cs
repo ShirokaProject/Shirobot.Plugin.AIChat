@@ -120,13 +120,17 @@ public sealed partial class AiChatPlugin
         return new ContentSegment { Kind = SegmentKind.Image, Mime = image.Mime, InlineBytes = Convert.FromBase64String(image.Base64) };
     }
 
-    private List<PluginChatTool> PluginToolsFor(MessageEvent message, ProactiveRequest? proactive, IEnumerable<IChatTool> builtIn)
+    private List<PluginChatTool> PluginToolsFor(MessageEvent message, ProactiveRequest? proactive, IEnumerable<IChatTool> builtIn, PluginFileBridge? files = null)
     {
         var config = _config.ToolUse.PluginTools;
-        // 主动插话不允许插件工具时仍然列出，调用时拒绝，见 ProcessAiCoreAsync。
-        if (!_config.ToolUse.Enabled || !config.Enabled) return [];
+        if (!_config.ToolUse.Enabled || !config.Enabled || proactive is { Addressed: false } && !config.AllowProactive) return [];
         var reserved = new HashSet<string>(_tools.Names.Concat(builtIn.Select(tool => tool.Definition.Function.Name)), StringComparer.Ordinal);
-        return PluginChatTool.Discover(Context, ToolContext(message, proactive), reserved, config.Disabled);
+        return PluginChatTool.Discover(Context, ToolContext(message, proactive) with { TurnId = Guid.NewGuid().ToString("N") }, reserved, config.Entries, files, config.Disabled,
+            entry => _config.ToolUse.Enabled && _config.ToolUse.PluginTools.Enabled &&
+                (proactive is not { Addressed: false } || _config.ToolUse.PluginTools.AllowProactive) &&
+                !_config.ToolUse.PluginTools.Disabled.Contains(entry.Name, StringComparer.OrdinalIgnoreCase) &&
+                _config.ToolUse.PluginTools.Entries.Any(current => current.Enabled && current.ProviderId == entry.ProviderId &&
+                    current.Service == entry.Service && current.Name == entry.Name && current.AdminOnly == entry.AdminOnly && current.AllowProactive == entry.AllowProactive));
     }
 
     /// <summary>传给插件工具的会话信息，提供方据此选择内容或自行发送消息。</summary>

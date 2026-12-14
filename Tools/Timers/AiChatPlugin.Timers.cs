@@ -95,7 +95,8 @@ public sealed partial class AiChatPlugin
                             new() { Role = "user", Content = request }
                         };
                         return useTools
-                            ? _tools.ChatAsync(_openAi, requestModel, messages, _config.ToolUse.MaxRounds, ct: ct, readOnlyOnly: true, maxOutputTokens: _config.Default.OutputTokenLimit())
+                            ? _tools.ChatAsync(_openAi, requestModel, messages, _config.ToolUse.MaxRounds, ct: ct, readOnlyOnly: true,
+                                maxOutputTokens: _config.Default.OutputTokenLimit(), executionModel: ResolveExecutionModel())
                             : _openAi.ChatAsync(_config.Default, requestModel,
                                 new OpenAiChatRequest { Model = requestModel.Name, Messages = messages, MaxCompletionTokens = _config.Default.OutputTokenLimit() }, ct);
                     }, ct: ct).ConfigureAwait(false);

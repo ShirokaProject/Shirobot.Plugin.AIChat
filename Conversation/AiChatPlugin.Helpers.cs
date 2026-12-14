@@ -16,6 +16,8 @@ public sealed partial class AiChatPlugin
         TextPart text => EstimateTokens(text.Text),
         FileTextPart file => EstimateTokens(file.Excerpt) + 20,
         ImagePart => TokenEstimate.ImageTokens,
+        AudioPart => 4800,
+        VideoPart => 12000,
         _ => 20
     });
 
@@ -25,6 +27,8 @@ public sealed partial class AiChatPlugin
     {
         TextPart text => text.Text,
         ImagePart => "[图片]",
+        AudioPart audio => audio.Placeholder,
+        VideoPart => VideoPart.Placeholder,
         FileTextPart file => $"[文件 {file.Name}: {Truncate(file.Excerpt, 300)}]",
         FileMetaPart file => $"[文件 {file.Name}]",
         _ => ""

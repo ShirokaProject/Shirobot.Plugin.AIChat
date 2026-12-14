@@ -233,7 +233,7 @@ internal sealed class ConversationStore
         var hasTransient = false;
         foreach (var part in turn.Parts)
         {
-            if (part is ImagePart { CachePath: null })
+            if (part is ImagePart { CachePath: null } or AudioPart or VideoPart)
             {
                 hasTransient = true;
                 break;
@@ -245,9 +245,13 @@ internal sealed class ConversationStore
         var stripped = new List<ChatPart>(turn.Parts.Count);
         foreach (var part in turn.Parts)
         {
-            stripped.Add(part is ImagePart { CachePath: null }
-                ? new TextPart(ImagePart.HistoryPlaceholder)
-                : part);
+            stripped.Add(part switch
+            {
+                ImagePart { CachePath: null } => new TextPart(ImagePart.HistoryPlaceholder),
+                AudioPart audio => new TextPart(audio.Placeholder),
+                VideoPart => new TextPart(VideoPart.Placeholder),
+                _ => part
+            });
         }
 
         return turn with { Parts = stripped };

@@ -9,12 +9,37 @@ namespace ShiroBot.AiChatPlugin.Conversation;
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(TextPart), "text")]
 [JsonDerivedType(typeof(ImagePart), "image")]
+[JsonDerivedType(typeof(AudioPart), "audio")]
+[JsonDerivedType(typeof(VideoPart), "video")]
 [JsonDerivedType(typeof(FileTextPart), "file_text")]
 [JsonDerivedType(typeof(FileMetaPart), "file_meta")]
 public abstract record ChatPart;
 
 /// <summary>纯文本。</summary>
 public sealed record TextPart(string Text) : ChatPart;
+
+/// <summary>音频只在当前用户轮次上传；历史保留位置和平台已有的转写。</summary>
+public sealed record AudioPart(
+    string? CachePath,
+    string Format,
+    int Bytes,
+    string? Transcript = null,
+    [property: JsonIgnore] byte[]? InlineBytes = null) : ChatPart
+{
+    internal string Placeholder => string.IsNullOrWhiteSpace(Transcript)
+        ? "[语音]" : $"[语音；平台转写：{Transcript}]";
+    internal string Mime => Format == "mp3" ? "audio/mpeg" : "audio/wav";
+}
+
+/// <summary>视频仅随当前请求及工具轮次上传；历史只保留占位。</summary>
+public sealed record VideoPart(
+    string? CachePath,
+    string Mime,
+    int Bytes,
+    [property: JsonIgnore] byte[]? InlineBytes = null) : ChatPart
+{
+    internal const string Placeholder = "[视频]";
+}
 
 /// <summary>
 /// 图片片段。优先用 CachePath 读字节转 base64；如果缓存写入失败，

@@ -22,7 +22,9 @@ internal sealed class ChatMessageDescriptor
 internal enum SegmentKind
 {
     Text,
-    Image
+    Image,
+    Audio,
+    Video
 }
 
 internal sealed class ContentSegment
@@ -40,4 +42,5 @@ internal sealed class ContentSegment
     /// <summary>Raw image supplied by a local plugin; encoded in bounded chunks.</summary>
     public string? ImageFilePath { get; init; }
     public string? Mime { get; init; }
+    public string? AudioFormat { get; init; }
 }
