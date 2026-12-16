@@ -5,6 +5,8 @@ using System.Text.Json;
 using ShiroBot.AiChatPlugin;
 using ShiroBot.AiChatPlugin.Config;
 using ShiroBot.AiChatPlugin.OpenAi;
+using ShiroBot.AiChatPlugin.Usage;
+using Tomlyn;
 
 internal static class ProviderModelChecks
 {
@@ -16,6 +18,7 @@ internal static class ProviderModelChecks
     static ProviderEntry Provider(string name) => new() { Name = name, BaseUrl = "https://" + name + ".example/v1", ApiKey = "fixture", FetchModels = true };
     public static async Task RunAsync()
     {
+        await CheckHeadersAsync();
         var plugin = new AiChatPlugin();
         var config = new PluginConfig { Providers = [Provider("first"), Provider("sg")] };
         config.Default.Model = "sg-gemini-3.8-flash-low";
@@ -61,14 +64,77 @@ internal static class ProviderModelChecks
         Check(Resolve(plugin, "unknown-model-x") is null, "Unknown providers must not be invented.");
         Console.WriteLine("PASS: cold starts, duplicate provider models, real request routing, completion/discovery failures, config reload, manual overrides, filters and credential isolation");
     }
+    private static async Task CheckHeadersAsync()
+    {
+        var config = TomlSerializer.Deserialize<PluginConfig>("""
+            [[providers]]
+            name = "custom"
+            base_url = "https://custom.example/v1"
+            api_key = "fixture"
+            headers = ["x-opencode-session: {session_id}", "X-Client: test:1"]
+            """, new TomlSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower })!;
+        var provider = config.Providers.Single();
+        using var client = new OpenAiClient(10, "");
+        client.RegisterProviders([provider, Provider("other")]);
+        var handler = new Handler();
+        var clients = (Dictionary<string, HttpClient>)typeof(OpenAiClient).GetField("_clients", Flags)!.GetValue(client)!;
+        clients[provider.BaseUrl + "\nno-redirect"] = new HttpClient(handler, false);
+        clients[provider.BaseUrl] = new HttpClient(handler, false);
+        var model = new ModelEntry { Name = "model", Provider = provider.Name };
+        OpenAiChatRequest Request() => new() { Model = model.Name, Messages = [new OpenAiMessage { Content = "test" }] };
+        string session;
+        using (UsageScope.Begin("bot / 群 123456789", "chat"))
+        {
+            await client.ChatAsync(config.Default, model, Request());
+            session = handler.LastSession!;
+            Check(session is { Length: 32 } && session.All(char.IsAsciiHexDigit) && handler.LastClient == "test:1",
+                "Provider headers must substitute an opaque session and preserve static values.");
+            using (UsageScope.Purpose("tool_execution"))
+            {
+                await client.ChatWithToolsAsync(model, Request());
+                Check(handler.LastSession == session, "Tool calls must keep the parent session.");
+            }
+            await client.ChatIncrementalAsync(model, Request(), _ => Task.CompletedTask);
+            Check(handler.LastSession == session, "Incremental chat must keep the session.");
+            await client.ChatStreamingBodyAsync(config.Default, model, [new() { Role = "user", Segments = [new() { Text = "test" }] }]);
+            Check(handler.LastSession == session, "Streaming uploads must keep the session.");
+        }
+        using (UsageScope.Begin("bot / 私聊 123456789", "chat"))
+        {
+            await client.ChatAsync(config.Default, model, Request());
+            Check(handler.LastSession != null && handler.LastSession != session, "Separate conversations must have distinct sessions.");
+        }
+        using (UsageScope.Begin("bot / 群 123456789", "proactive"))
+        {
+            await client.ChatAsync(config.Default, model, Request());
+            Check(handler.LastSession == session, "Later turns must keep the conversation ID.");
+        }
+        await client.ChatAsync(config.Default, model, Request());
+        var anonymous = handler.LastSession;
+        await client.ChatAsync(config.Default, model, Request());
+        Check(anonymous != null && anonymous != handler.LastSession, "Unrelated standalone calls must not share a session.");
+        await client.ChatAsync(config.Default, new ModelEntry { Name = "plain", BaseUrl = provider.BaseUrl, ApiKey = "fixture" }, Request());
+        Check(handler.LastSession == null && handler.LastClient == null, "Headers must not leak to an unconfigured model at the same endpoint.");
+        foreach (var invalid in new[] { "X-Test: foo\r\nX-Inject: secret", "Authorization: secret", "X-Test", "X-Test: " })
+        {
+            provider.Headers = [invalid];
+            try { await client.ChatAsync(config.Default, model, Request()); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("模型请求头") && !ex.Message.Contains("secret")) { continue; }
+            throw new Exception("Invalid headers must be rejected without exposing their values.");
+        }
+        Console.WriteLine("PASS: provider header configuration, session stability, isolation and validation");
+    }
+
     private sealed class Handler : HttpMessageHandler
     {
         public bool DiscoveryFails, ChatFails;
-        public string? LastChatHost, LastChatModel;
+        public string? LastChatHost, LastChatModel, LastSession, LastClient;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (request.Method == HttpMethod.Get)
                 return DiscoveryFails ? new(HttpStatusCode.ServiceUnavailable) : new(HttpStatusCode.OK) { Content = new StringContent("{\"data\":[{\"id\":\"gemini-3.8-flash-low\"},{\"id\":\"other-model\"}]}", Encoding.UTF8, "application/json") };
+            LastSession = request.Headers.TryGetValues("x-opencode-session", out var ids) ? ids.Single() : null;
+            LastClient = request.Headers.TryGetValues("X-Client", out var values) ? values.Single() : null;
             LastChatHost = request.RequestUri!.Host;
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)); LastChatModel = body.RootElement.GetProperty("model").GetString();
             if (ChatFails) return new(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{\"error\":{\"message\":\"fixture failure\"}}", Encoding.UTF8, "application/json") };
