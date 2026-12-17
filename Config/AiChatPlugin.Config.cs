@@ -325,6 +325,7 @@ public sealed partial class AiChatPlugin
         # 每个 provider 有独立的 base_url 和 api_key。
         # model 通过 provider = "名称" 引用。
         # fetch_models = true 时启动自动从 /v1/models 拉取可用模型。
+        # 可在需要的服务商下添加聊天请求头，例如 headers = ["x-opencode-session: {session_id}"]。
 
         [[providers]]
         name = "openai"

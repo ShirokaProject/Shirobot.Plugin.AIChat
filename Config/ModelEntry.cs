@@ -18,6 +18,9 @@ public sealed class ProviderEntry
     [ConfigField("该服务商接口使用的 API 密钥。", Label = "API 密钥", Type = "password")]
     public string ApiKey { get; set; } = "";
 
+    [ConfigField("仅用于聊天补全。每项写成 X-Name: value，{session_id} 会替换为当前会话的匿名标识。", Label = "模型请求头")]
+    public string[] Headers { get; set; } = [];
+
     /// <summary>是否在启动时从 API 自动拉取 models 列表。</summary>
     [ConfigField("启动或刷新时从服务商 /models 接口获取可用模型。", Label = "自动获取模型列表")]
     public bool FetchModels { get; set; }

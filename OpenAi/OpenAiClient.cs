@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -55,23 +56,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         OpenAiChatRequest request,
         CancellationToken ct = default)
     {
-        var (baseUrl, apiKey) = ResolveEndpoint(model);
-
-        if (string.IsNullOrWhiteSpace(baseUrl))
-        {
-            throw new InvalidOperationException("base_url 未配置");
-        }
-        if (string.IsNullOrWhiteSpace(apiKey))
-        {
-            throw new InvalidOperationException("api_key 未配置");
-        }
-
-        var http = GetClient(baseUrl);
-        var url = JoinUrl(baseUrl, "chat/completions");
-
-        using var httpReq = new HttpRequestMessage(HttpMethod.Post, url);
-        httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var httpReq = CreateChatRequest(model, "application/json", out var http);
 
         BotLog.Info($"[AiChat] 请求 {model.Name}: messages={request.Messages.Count}, body=streaming");
         httpReq.Content = new StreamingChatContent(Prepare(model, request));
@@ -84,15 +69,9 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         OpenAiChatRequest request,
         CancellationToken ct = default)
     {
-        var (baseUrl, apiKey) = ResolveEndpoint(model);
-        if (string.IsNullOrWhiteSpace(baseUrl)) throw new InvalidOperationException("base_url 未配置");
-        if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException("api_key 未配置");
-
-        using var httpReq = new HttpRequestMessage(HttpMethod.Post, JoinUrl(baseUrl, "chat/completions"));
-        httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var httpReq = CreateChatRequest(model, "application/json", out var http);
         httpReq.Content = new StreamingChatContent(Prepare(model, request));
-        return await SendAndParseMessageAsync(GetClient(baseUrl), httpReq, model, request, ct).ConfigureAwait(false);
+        return await SendAndParseMessageAsync(http, httpReq, model, request, ct).ConfigureAwait(false);
     }
 
     public async Task<string> ChatIncrementalAsync(ModelEntry model, OpenAiChatRequest request,
@@ -105,15 +84,10 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
     public async Task<OpenAiResponseMessage> ChatWithToolsIncrementalAsync(ModelEntry model, OpenAiChatRequest request,
         Func<string, Task> onContent, CancellationToken ct = default)
     {
-        var (baseUrl, apiKey) = ResolveEndpoint(model);
-        if (string.IsNullOrWhiteSpace(baseUrl)) throw new InvalidOperationException("base_url 未配置");
-        if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException("api_key 未配置");
         request.Stream = true;
-        using var httpReq = new HttpRequestMessage(HttpMethod.Post, JoinUrl(baseUrl, "chat/completions"));
-        httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        using var httpReq = CreateChatRequest(model, "text/event-stream", out var http);
         httpReq.Content = new StreamingChatContent(Prepare(model, request));
-        return await SendIncrementalMessageAsync(GetClient(baseUrl), httpReq, model, request, onContent, ct).ConfigureAwait(false);
+        return await SendIncrementalMessageAsync(http, httpReq, model, request, onContent, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -127,19 +101,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         CancellationToken ct = default,
         Func<string, Task>? onContent = null)
     {
-        var (baseUrl, apiKey) = ResolveEndpoint(model);
-
-        if (string.IsNullOrWhiteSpace(baseUrl))
-            throw new InvalidOperationException("base_url 未配置");
-        if (string.IsNullOrWhiteSpace(apiKey))
-            throw new InvalidOperationException("api_key 未配置");
-
-        var http = GetClient(baseUrl);
-        var url = JoinUrl(baseUrl, "chat/completions");
-
-        using var httpReq = new HttpRequestMessage(HttpMethod.Post, url);
-        httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var httpReq = CreateChatRequest(model, "application/json", out var http);
         var request = StreamingChatContent.CreateRequest(model.Name, messages, stream: onContent is not null,
             maxCompletionTokens: defaults.OutputTokenLimit());
         httpReq.Content = new StreamingChatContent(Prepare(model, request));
@@ -441,7 +403,7 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
             var (source, purpose) = UsageScope.Tag;
             var shape = RequestShape.Of(request);
             // 对话和主动插话共用会话历史，应当能复用彼此的前缀；摘要、压缩等独立请求不比较。
-            var (baseUrl, apiKey) = ResolveEndpoint(model);
+            var (baseUrl, apiKey, _) = ResolveEndpoint(model);
             var endpoint = baseUrl + "\n" + apiKey;
             var upstream = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
             // 有的上游只在命中缓存时才返回缓存字段：同一上游模型返回过一次后，缺少字段就按 0 命中计，
@@ -512,9 +474,53 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
         }
     }
 
-    private HttpClient GetClient(string baseUrl)
+    private HttpRequestMessage CreateChatRequest(ModelEntry model, string accept, out HttpClient http)
     {
-        var key = baseUrl.TrimEnd('/');
+        var (baseUrl, apiKey, headers) = ResolveEndpoint(model);
+        if (string.IsNullOrWhiteSpace(baseUrl)) throw new InvalidOperationException("base_url 未配置");
+        if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException("api_key 未配置");
+
+        http = GetClient(baseUrl, allowRedirect: headers.Length == 0);
+        var request = new HttpRequestMessage(HttpMethod.Post, JoinUrl(baseUrl, "chat/completions"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(accept));
+
+        // 只在本次请求上设置，避免复用 HttpClient 时串用其他会话或服务商的请求头。
+        string? session = null;
+        foreach (var line in headers)
+        {
+            var colon = line.IndexOf(':');
+            var name = colon > 0 ? line[..colon].Trim() : "";
+            var value = line[(colon + 1)..].Trim();
+            if (name.Length <= 2 || !name.StartsWith("X-", StringComparison.OrdinalIgnoreCase) ||
+                name.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-') || value.Length == 0 ||
+                line.Any(c => c < ' ' || c > '~') || request.Headers.Contains(name))
+                throw new InvalidOperationException("模型请求头须为不重复的 X-Name: value，只能使用可打印 ASCII 字符。");
+
+            if (value.Contains("{session_id}", StringComparison.Ordinal))
+            {
+                session ??= SessionId(baseUrl, apiKey);
+                value = value.Replace("{session_id}", session, StringComparison.Ordinal);
+            }
+            request.Headers.Add(name, value);
+        }
+        return request;
+    }
+
+    private static string SessionId(string baseUrl, string apiKey)
+    {
+        var source = UsageScope.Tag.Source;
+        // 没有会话来源的独立调用（例如插件标注）不能共用一个全局会话。
+        if (source == "-") return Guid.NewGuid().ToString("N");
+        var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(apiKey),
+            Encoding.UTF8.GetBytes("aichat-session-v1\n" + baseUrl.TrimEnd('/') + "\n" + source));
+        return Convert.ToHexStringLower(hash.AsSpan(0, 16));
+    }
+
+    private HttpClient GetClient(string baseUrl, bool allowRedirect = true)
+    {
+        // 自动重定向会把自定义请求头转发给其他站点。
+        var key = baseUrl.TrimEnd('/') + (allowRedirect ? "" : "\nno-redirect");
         lock (_clientsLock)
         {
             if (_clients.TryGetValue(key, out var existing))
@@ -522,7 +528,9 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
                 return existing;
             }
 
-            var client = new HttpClient(HttpProxy.CreateHandler(_httpProxy))
+            var handler = HttpProxy.CreateHandler(_httpProxy);
+            handler.AllowAutoRedirect = allowRedirect;
+            var client = new HttpClient(handler)
             {
                 Timeout = _timeout,
             };
@@ -545,14 +553,14 @@ internal sealed class OpenAiClient(int timeoutSeconds, string httpProxy, UsageSt
     /// 2. model 自身有 BaseUrl/ApiKey → 直接用
     /// 不再回退到 DefaultSection。
     /// </summary>
-    private (string baseUrl, string apiKey) ResolveEndpoint(ModelEntry model)
+    private (string baseUrl, string apiKey, string[] headers) ResolveEndpoint(ModelEntry model)
     {
         if (!string.IsNullOrWhiteSpace(model.Provider) && _providers.TryGetValue(model.Provider, out var provider))
         {
-            return (provider.BaseUrl, provider.ApiKey);
+            return (provider.BaseUrl, provider.ApiKey, provider.Headers);
         }
 
-        return (model.BaseUrl ?? "", model.ApiKey ?? "");
+        return (model.BaseUrl ?? "", model.ApiKey ?? "", []);
     }
 
     /// <summary>
