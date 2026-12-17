@@ -63,24 +63,36 @@ public sealed partial class AiChatPlugin
     private async Task<string> ExecuteTextWithFallbackAsync(ModelEntry model,
         Func<ModelEntry, Task<string>> operation, CancellationToken ct, bool retryTransientHttpErrors = false)
     {
-        try
+        var names = _config.Default.FallbackModels;
+        var next = 0;
+        var attempted = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { GetModelDisplayId(model) };
+        while (true)
         {
-            return await ExecuteWithRetryAsync(() => operation(model), ct, retryTransientHttpErrors).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested && ex is not ToolRoundResponseFailedException && (ex is not OperationCanceledException || ex is TaskCanceledException))
-        {
-            if (string.IsNullOrWhiteSpace(_config.Default.FallbackModel)) throw;
-            var fallback = ResolveModel(_config.Default.FallbackModel);
-            if (fallback is null)
+            try
             {
-                BotLog.Warning($"[AiChat] 备用模型 {_config.Default.FallbackModel} 未注册，无法回退。");
-                throw;
+                return await ExecuteWithRetryAsync(() => operation(model), ct, retryTransientHttpErrors).ConfigureAwait(false);
             }
-            if (string.Equals(GetModelDisplayId(model), GetModelDisplayId(fallback), StringComparison.OrdinalIgnoreCase))
-                throw;
-
-            BotLog.Warning($"[AiChat] 模型 {GetModelDisplayId(model)} 请求失败，回退到 {GetModelDisplayId(fallback)}: {ex.Message}");
-            return await ExecuteWithRetryAsync(() => operation(fallback), ct, retryTransientHttpErrors).ConfigureAwait(false);
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is not ToolRoundResponseFailedException &&
+                (ex is not OperationCanceledException || ex is TaskCanceledException))
+            {
+                ModelEntry? fallback = null;
+                while (next < names.Length)
+                {
+                    var name = names[next++];
+                    var candidate = ResolveModel(name);
+                    if (candidate is null)
+                    {
+                        BotLog.Warning($"[AiChat] 备用模型 {name} 未注册，跳过。");
+                        continue;
+                    }
+                    if (!attempted.Add(GetModelDisplayId(candidate))) continue;
+                    fallback = candidate;
+                    break;
+                }
+                if (fallback is null) throw;
+                BotLog.Warning($"[AiChat] 模型 {GetModelDisplayId(model)} 请求失败，回退到 {GetModelDisplayId(fallback)}: {ex.Message}");
+                model = fallback;
+            }
         }
     }
 

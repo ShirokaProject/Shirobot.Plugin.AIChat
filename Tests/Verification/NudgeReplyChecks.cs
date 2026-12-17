@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using ShiroBot.AiChatPlugin;
 using ShiroBot.AiChatPlugin.Config;
+using ShiroBot.AiChatPlugin.Conversation;
 using ShiroBot.AiChatPlugin.OpenAi;
 using ShiroBot.Model.QQ;
 using ShiroBot.SDK.Abstractions;
@@ -24,6 +25,7 @@ internal static class NudgeReplyChecks
     {
         public List<string> Requests { get; } = [];
         public Func<int, string, object> Reply { get; set; } = (_, _) => Text("好的");
+        public Func<CancellationToken, Task>? BeforeReply { get; set; }
 
         public static object Text(string text) => new { role = "assistant", content = text };
 
@@ -32,6 +34,7 @@ internal static class NudgeReplyChecks
             // 请求体里的中文是 \uXXXX 转义，解开后再按原文匹配。
             var body = System.Text.RegularExpressions.Regex.Unescape(await request.Content!.ReadAsStringAsync(ct));
             Requests.Add(body);
+            if (BeforeReply is not null) await BeforeReply(ct);
             var message = Reply(Requests.Count - 1, body);
             var response = JsonSerializer.Serialize(new
             {
@@ -72,6 +75,8 @@ internal static class NudgeReplyChecks
             var sent = new List<(Channel Channel, string Text)>();
             var pokes = new List<(string Group, string User)>();
             var reactions = new List<(string Group, string Message, string Reaction, QReactionType Type, bool Add)>();
+            TaskCompletionSource? reactionAdded = null;
+            var reactionSupported = true;
             string Describe(IEnumerable<MessageSegment> segments) => string.Concat(segments.Select(s => s switch
             {
                 TextSegment t => t.Text, MentionSegment m => "@" + m.UserId, _ => ""
@@ -97,7 +102,9 @@ internal static class NudgeReplyChecks
             {
                 if (m.Name == "SendNudgeAsync") { pokes.Add(((string)args![0]!, (string)args[1]!)); return Task.CompletedTask; }
                 if (m.Name == "SendMessageReactionAsync" && args is [string g, string mid, string reaction, QReactionType type, bool add, CancellationToken])
-                { reactions.Add((g, mid, reaction, type, add)); return Task.CompletedTask; }
+                { reactions.Add((g, mid, reaction, type, add)); reactionAdded?.TrySetResult(); return Task.CompletedTask; }
+                if (m.Name == "SendMessageReactionAsync" && args is [string groupId, string messageId, string face, bool adding, CancellationToken])
+                { reactions.Add((groupId, messageId, face, default, adding)); reactionAdded?.TrySetResult(); return Task.CompletedTask; }
                 return Default(m.ReturnType);
             });
             var config = Proxy<IConfigContext>((m, _) => m.Name == "get_ConfigPath" ? Path.Combine(root, "config.toml") : Default(m.ReturnType));
@@ -109,7 +116,7 @@ internal static class NudgeReplyChecks
                 "get_Lifetime" => lifetime,
                 "get_InstanceId" => "qq-group",
                 "get_Platform" => "qq",
-                "GetAdapterExtension" when m.ReturnType == typeof(IQGroupApi) => groupApi,
+                "GetAdapterExtension" when m.ReturnType == typeof(IQGroupApi) => reactionSupported ? groupApi : null,
                 _ => Default(m.ReturnType)
             });
 
@@ -212,6 +219,92 @@ internal static class NudgeReplyChecks
                 "Reactions must target the current message by default and use QQ emoji code points; emoji QQ lacks (❤) and face numbers must be rejected.");
             Check(sent.Count == 0, "A reaction-only turn must not send an empty message: " + string.Join(" | ", sent.Select(x => x.Text)) + $" requests={upstream.Requests.Count - start}");
             Console.WriteLine("PASS: react_message adds QQ-supported emoji reactions to the current or a given message, rejects others, and reaction-only turns stay silent");
+
+            async Task SlowRequestAdds373OnceAsync()
+            {
+                var delay = AiChatPlugin.SlowRequestReactionAfter;
+                Check(delay == TimeSpan.FromSeconds(10), "The slow request reaction threshold must default to 10 seconds.");
+                AiChatPlugin.SlowRequestReactionAfter = TimeSpan.FromMilliseconds(200);
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                reactionAdded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                upstream.Reply = (_, _) => Upstream.Text("慢请求完成");
+                upstream.BeforeReply = async ct => { started.TrySetResult(); await release.Task.WaitAsync(ct); };
+                reactions.Clear();
+                var slow = Say("404", "等一会再回答");
+                try
+                {
+                    await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Check(reactions.Count == 0, "Do not add the reaction as soon as a request starts.");
+                    await reactionAdded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Check(!slow.IsCompleted && reactions is [("123", "404", "373", _, true)],
+                        "A slow QQModel request must add face 373 once to the original group message while still waiting.");
+                    release.TrySetResult();
+                    await slow.WaitAsync(TimeSpan.FromSeconds(5));
+                    Check(reactions is [("123", "404", "373", _, true), ("123", "404", "373", _, false)] &&
+                        sent.Any(item => item.Text.Contains("慢请求完成")),
+                        "The slow reaction must be removed after the final answer without adding it again.");
+
+                    reactions.Clear();
+                    upstream.BeforeReply = null;
+                    await Say("405", "马上回答");
+                    await Task.Delay(TimeSpan.FromMilliseconds(400));
+                    Check(reactions.Count == 0, "A completed fast request must not leave a delayed reaction behind.");
+
+                    started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    upstream.BeforeReply = async ct => { started.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); };
+                    var canceled = Say("406", "取消这条");
+                    await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    var pendingRequests = (PendingAiRequests)typeof(AiChatPlugin).GetField("_pendingRequests", Flags)!.GetValue(plugin)!;
+                    await pendingRequests.CancelBeforeReplyAsync(new MessageDeletedEvent
+                    {
+                        Platform = "qq", InstanceId = "qq-group", Channel = Channel.Group("123"), MessageId = "406"
+                    });
+                    await canceled.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Task.Delay(TimeSpan.FromMilliseconds(400));
+                    Check(reactions.Count == 0, "A canceled request must not add a delayed reaction.");
+
+                    started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    reactionAdded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var canceledAfterReaction = Say("408", "贴完再取消");
+                    await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await reactionAdded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await pendingRequests.CancelBeforeReplyAsync(new MessageDeletedEvent
+                    {
+                        Platform = "qq", InstanceId = "qq-group", Channel = Channel.Group("123"), MessageId = "408"
+                    });
+                    await canceledAfterReaction.WaitAsync(TimeSpan.FromSeconds(5));
+                    Check(reactions is [("123", "408", "373", _, true), ("123", "408", "373", _, false)],
+                        "Canceling a request after adding 373 must still remove it with a fresh cancellation token.");
+                }
+                finally
+                {
+                    release.TrySetResult();
+                    upstream.BeforeReply = null;
+                    reactionAdded = null;
+                    AiChatPlugin.SlowRequestReactionAfter = delay;
+                }
+            }
+
+            async Task SlowReactionRequiresQqModelGroupAsync()
+            {
+                var react = typeof(AiChatPlugin).GetMethod("ReactToSlowRequestAsync", Flags)!;
+                var current = new MessageEvent { Platform = "qq", InstanceId = "qq-group", MessageId = "407",
+                    Channel = Channel.Group("123"), Sender = new User("10001"), Segments = [] };
+                reactions.Clear();
+                using var pending = new PendingAiRequest(() => { });
+                foreach (var unsupported in new[] { current with { Platform = "discord" },
+                    current with { Channel = Channel.Direct("10001") }, current with { MessageId = AiChatPlugin.NudgeMessagePrefix + "e3" } })
+                    await ((Task)react.Invoke(plugin, [unsupported, pending, pending.Token])!).WaitAsync(TimeSpan.FromSeconds(1));
+                reactionSupported = false;
+                try { await ((Task)react.Invoke(plugin, [current, pending, pending.Token])!).WaitAsync(TimeSpan.FromSeconds(1)); }
+                finally { reactionSupported = true; }
+                Check(reactions.Count == 0, "Only QQModel group messages with a real source message can receive the slow reaction.");
+            }
+
+            await SlowRequestAdds373OnceAsync();
+            await SlowReactionRequiresQqModelGroupAsync();
+            Console.WriteLine("PASS: slow QQModel requests add 373 once and remove it on completion or cancellation; fast and unsupported requests do not react");
         }
         finally
         {

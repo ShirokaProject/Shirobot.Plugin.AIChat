@@ -12,7 +12,7 @@
         <ShiroBotPluginPackagingEnabled Condition="'$(Configuration)' == 'Release'">true</ShiroBotPluginPackagingEnabled>
         <ShiroBotPluginPackagingEnabled Condition="'$(Configuration)' != 'Release'">false</ShiroBotPluginPackagingEnabled>
         <DebugType>portable</DebugType>
-        <ShiroBotPluginSharedAssemblies>ShiroBot.Model.QQ;ShiroBot.Model.Discord;ShiroBot.Model.Telegram</ShiroBotPluginSharedAssemblies>
+        <ShiroBotPluginSharedAssemblies>ShiroBot.Model.QQ;ShiroBot.Model.Discord;ShiroBot.Model.Telegram;Tomlyn</ShiroBotPluginSharedAssemblies>
     </PropertyGroup>
 
     <ItemGroup>
@@ -20,6 +20,7 @@
         <InternalsVisibleTo Include="ShiroBot.AiChatPlugin.Verification" />
         <PackageReference Include="ShiroBot.SDK" Version="$(ShiroBotSdkVersion)" />
         <PackageReference Include="DrAbc.SilkCodec" Version="1.0.0" />
+        <PackageReference Include="Tomlyn" Version="2.10.1" />
         <!-- Dashboard 自定义网页，按相对路径嵌入，资源名形如 web/skills/index.html -->
         <EmbeddedResource Include="Web/**/*" LogicalName="web/%(RecursiveDir)%(Filename)%(Extension)" />
     </ItemGroup>

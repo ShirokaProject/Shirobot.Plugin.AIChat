@@ -44,6 +44,9 @@ public sealed partial class AiChatPlugin
         string? prefixToStrip, bool isGroup, bool invokedByMention, ProactiveRequest? proactive = null)
     {
         using var pending = _pendingRequests.Register(message);
+        using var progressStop = CancellationTokenSource.CreateLinkedTokenSource(pending.Token);
+        var progress = proactive is null or { Addressed: true }
+            ? ReactToSlowRequestAsync(message, pending, progressStop.Token) : Task.CompletedTask;
         // 主动回复依据的消息被撤回时，在回复发出前取消。
         using var abort = proactive?.Abort.Register(() => _ = pending.CancelBeforeReplyAsync());
         try
@@ -75,6 +78,8 @@ public sealed partial class AiChatPlugin
         }
         finally
         {
+            await progressStop.CancelAsync().ConfigureAwait(false);
+            await progress.ConfigureAwait(false);
             if (proactive is not null) proactive.ReplyStarted = pending.ReplyStarted;
         }
     }

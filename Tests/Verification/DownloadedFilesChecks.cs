@@ -53,7 +53,7 @@ internal static class DownloadedFilesChecks
             var text = await files.SaveAsync(Encoding.UTF8.GetBytes("file body"), "text/plain", "notes.txt", default);
             using var sendText = new SendDownloadedFileTool(files, (file, asImage, _) => { Check(!asImage && file.Info.file_name == "notes.txt", "Document not sent as a file."); return Task.FromResult("File sent successfully."); });
             Check(await sendText.ExecuteAsync("{\"file_id\":\"" + text.file_id + "\"}") == "File sent successfully.", "Document attachment failed.");
-            using var oversized = new HttpFetchTool(new() { MaxFileBytes = 1024 }, handler: new Handler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[2048]) })), downloads: files);
+            using var oversized = new HttpFetchTool(new() { MaxFileMb = 1m / 1024 }, handler: new Handler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[2048]) })), downloads: files);
             try { await oversized.ExecuteAsync("{\"url\":\"https://example.com/large\",\"response_mode\":\"file\"}"); throw new Exception("Oversize file accepted."); } catch (InvalidOperationException) { }
             using var failed = new HttpFetchTool(new(), handler: new Handler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new ByteArrayContent(png) })), downloads: files);
             try { await failed.ExecuteAsync("{\"url\":\"https://example.com/missing\",\"response_mode\":\"file\"}"); throw new Exception("Failed response saved as a file."); } catch (HttpFetchException) { }
@@ -104,7 +104,7 @@ internal static class DownloadedFilesChecks
             catch (HttpFetchException) { Check(calls == 1, "Write requests must never be retried automatically."); }
             Console.WriteLine("PASS: http_fetch retries transient read failures, not 404s or writes");
         }
-        using var tavily = new TavilySearchClient(new() { ApiKey = "test" }, "", new Handler(async request => {
+        using var tavily = new TavilySearchClient(new() { ApiKey = ["test"] }, "", new Handler(async request => {
             using var input = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
             Check(input.RootElement.GetProperty("include_images").GetBoolean() && input.RootElement.GetProperty("include_image_descriptions").GetBoolean(), "Image search flags missing.");
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""

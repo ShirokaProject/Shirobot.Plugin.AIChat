@@ -1,27 +1,17 @@
 using System.Text;
-using ShiroBot.AiChatPlugin.Config;
 using ShiroBot.AiChatPlugin.OpenAi;
 using ShiroBot.SDK.Abstractions;
 
 namespace ShiroBot.AiChatPlugin.Tools;
 
-/// <summary>一轮工具循环内的上下文管理设置，来自 tool_use.context。</summary>
+/// <summary>一轮工具循环内的内置上下文管理策略。</summary>
 internal sealed record ToolContextOptions(
     bool Enabled = true,
     int ClearAfterChars = 60_000,
     int KeepRecentResults = 3,
     int ClearAtLeastChars = 20_000,
     int CompactAfterChars = 150_000,
-    int LongTaskMaxRounds = 60)
-{
-    public static ToolContextOptions From(ToolContextSection section) => new(
-        section.Enabled,
-        Math.Max(1_000, section.ClearAfterChars),
-        Math.Clamp(section.KeepRecentResults, 1, 20),
-        Math.Max(0, section.ClearAtLeastChars),
-        section.CompactAfterChars <= 0 ? 0 : Math.Max(10_000, section.CompactAfterChars),
-        Math.Clamp(section.LongTaskMaxRounds, 1, ChatToolRegistry.LongTaskRoundsLimit));
-}
+    int LongTaskMaxRounds = 60);
 
 /// <summary>
 /// 一轮工具循环内的上下文管理，做法和常见编程代理一致：

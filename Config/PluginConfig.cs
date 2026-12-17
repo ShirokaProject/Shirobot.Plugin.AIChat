@@ -1,4 +1,6 @@
 using ShiroBot.SDK.Config;
+using Tomlyn;
+using Tomlyn.Serialization;
 
 namespace ShiroBot.AiChatPlugin.Config;
 
@@ -7,13 +9,13 @@ namespace ShiroBot.AiChatPlugin.Config;
 /// </summary>
 public sealed class PluginConfig
 {
-    [ConfigField("默认模型、提示词、请求重试和并发设置。", Label = "默认设置")]
+    [ConfigField("默认模型、提示词、请求重试和并发设置。", Label = "模型设置")]
     public DefaultSection Default { get; set; } = new();
     [ConfigField("可选的主人提示词文本，默认关闭，不改变实际管理权限。", Label = "主人提示词")]
     public OwnerPromptSection OwnerPrompt { get; set; } = new();
-    [ConfigField("配置各服务商的接口地址、密钥和模型自动发现。", Label = "模型服务商")]
+    [ConfigField("配置 OpenAI 兼容接口的地址、密钥和模型自动发现。", Label = "模型服务商", Group = "providers", GroupLabel = "服务商设置")]
     public List<ProviderEntry> Providers { get; set; } = [];
-    [ConfigField("手动注册模型及其所属服务商和视觉能力。", Label = "模型列表")]
+    [ConfigField("手动注册模型及其所属服务商和视觉能力。", Label = "模型列表", Group = "providers", GroupLabel = "服务商设置")]
     public List<ModelEntry> Models { get; set; } = [];
     [ConfigField("对话历史、图片记忆和 compact 摘要设置。", Label = "历史与压缩")]
     public HistorySection History { get; set; } = new();
@@ -27,8 +29,9 @@ public sealed class PluginConfig
     public PermissionsSection Permissions { get; set; } = new();
     [ConfigField("全局工具开关及各工具的独立配置。", Label = "工具调用")]
     public ToolUseSection ToolUse { get; set; } = new();
-    [ConfigField("按条添加可复用的任务说明；AI 先看名称和用途，需要时调用 skill 加载步骤。", Label = "自定义技能")]
-    public CustomSkillSection Skills { get; set; } = new();
+    // 只读取旧配置用于迁移，技能统一在自定义Skill 页面管理。
+    [TomlInclude, TomlIgnore(Condition = TomlIgnoreCondition.WhenWriting)]
+    internal CustomSkillSection Skills { get; set; } = new();
     [ConfigField("让其他插件借用这里配置的模型，例如 MemePlugin 的 AI 标注；需要宿主 1.0.3。", Label = "对其他插件开放模型")]
     public PluginApiSection PluginApi { get; set; } = new();
     [ConfigField("模型和搜索请求共用的代理设置；安全网页抓取使用公网直连。", Label = "网络设置")]
@@ -43,9 +46,10 @@ public sealed class DefaultSection
     public const string LegacySharedPromptSuffix = "你正在群聊中对话。用户消息会带有说话者标识（如 [张三/123456]）。请根据说话者区分上下文和指代，像群聊成员一样自然、简短地回复，不要写成大段说明，不要使用Markdown格式，除非用户明确要求。";
     [ConfigField("填写已注册模型名或 provider-model。", Label = "默认模型")]
     public string Model { get; set; } = "gpt-4o-mini";
-    /// <summary>对话或历史压缩失败时使用的模型；留空禁用。</summary>
-    [ConfigField("对话或历史压缩失败时使用；留空禁用。", Label = "备用模型")]
+    /// <summary>对话或历史压缩失败时按顺序尝试；兼容原来的单模型写法。</summary>
+    [ConfigField("按顺序填写多个模型名或 provider-model，用英文逗号或换行分隔；前一个重试后仍失败时尝试下一个。自动跳过重复项、当前模型和未注册的模型；留空禁用。", Label = "备用模型", Type = "text")]
     public string FallbackModel { get; set; } = "";
+    internal string[] FallbackModels => ConfigValues.Split(FallbackModel, StringComparer.OrdinalIgnoreCase);
     [ConfigField("默认对话的 system prompt。", Label = "默认提示词", Type = "text")]
     public string DefaultPrompt { get; set; } = "你是一个乐于助人的助手。";
     [ConfigField("共享模式额外追加的 system prompt；留空不追加。", Label = "群聊共享提示词补充", Type = "text")]
@@ -123,14 +127,11 @@ public sealed class HistorySection
     [ConfigField("历史估算用量超过此预算的 75% 时，在回复后自动压缩成历史摘要；超过 100% 时在回复前压缩。压缩后保留的原文、分块大小和摘要长度上限按它推算，不要超过聊天模型的上下文窗口。", Label = "历史压缩 Token 预算", Min = 1000)]
     public int MaxTokens { get; set; } = 180000;
 
-    [ConfigField("会话闲置这么多分钟后，如果历史超过“闲置压缩阈值”，就在后台提前压缩。闲置后上游缓存基本已过期，这时压缩不浪费缓存，下次有人说话时请求也更小；0 表示关闭。", Label = "闲置压缩等待（分钟）", Min = 0)]
+    [ConfigField("会话闲置这么多分钟后，如果历史超过 80000 Token，就在后台提前压缩，保留最近 24000 Token 原文；0 表示关闭。", Label = "闲置压缩等待（分钟）", Min = 0)]
     public int IdleCompactMinutes { get; set; } = 60;
 
-    [ConfigField("闲置压缩只处理历史估算超过这么多 Token 的会话；超过“历史压缩 Token 预算”的 75% 时，回复后本来就会压缩。", Label = "闲置压缩阈值（Token）", Min = 1000)]
-    public int IdleCompactTokens { get; set; } = 80000;
-
-    [ConfigField("闲置压缩后保留的最近原文；比普通压缩多留一些，最近聊过的内容不进摘要。", Label = "闲置压缩保留原文（Token）", Min = 1000)]
-    public int IdleCompactKeepTokens { get; set; } = 24000;
+    internal int IdleCompactTokens { get; set; } = 80000;
+    internal int IdleCompactKeepTokens { get; set; } = 24000;
 
     [ConfigField("压缩前把要并入摘要的原文追加到会话归档，模型可以用 search_history 按关键词或日期查回原话；#clear 时一起删除。", Label = "归档压缩前的原文")]
     public bool ArchiveCompacted { get; set; } = true;
@@ -138,11 +139,8 @@ public sealed class HistorySection
     [ConfigField("归档原文保留的天数，超过的每天清理一次；0 表示永久保留。", Label = "归档保留天数", Min = 0)]
     public int ArchiveRetentionDays { get; set; } = 90;
 
-    [ConfigField("search_history 一次最多返回多少条原文；模型不指定条数时也按这个值。", Label = "归档检索最多条数", Min = 1, Max = 200)]
-    public int ArchiveSearchMaxResults { get; set; } = 30;
-
-    [ConfigField("search_history 一次返回结果的总字数上限，超出的条目省略；结果在本轮请求末尾，不影响前缀缓存。", Label = "归档检索字数上限", Min = 2000, Max = 200000)]
-    public int ArchiveSearchMaxChars { get; set; } = 20000;
+    internal int ArchiveSearchMaxResults { get; set; } = 30;
+    internal int ArchiveSearchMaxChars { get; set; } = 20000;
 
     /// <summary>后续请求至少保留原图的最近用户轮次数。0 表示只发送本条消息的图片。</summary>
     [ConfigField("后续请求至少保留最近多少轮用户消息的原图；0 只发本条消息的图片。大于 0 时图片留在原消息位置，更早的图片在总数超过上限时成批移除，前缀缓存不会每轮都断。", Label = "图片记忆轮数", Min = 0)]
@@ -157,8 +155,17 @@ public sealed class HistorySection
 
 public sealed class ResourcesSection
 {
-    [ConfigField("语音下载及转换后的单条音频大小上限。", Label = "单条音频大小上限（字节）", Min = 1024)]
-    public long MaxAudioBytes { get; set; } = 10 * 1024 * 1024;
+    private decimal? _maxAudioMb;
+    private decimal? _maxVideoMb;
+    private decimal? _maxImageMb;
+    private long _legacyMaxAudioBytes = 10 * ConfigSize.BytesPerMb;
+    private long _legacyMaxVideoBytes = 16 * ConfigSize.BytesPerMb;
+    private long _legacyMaxImageBytes = 8 * ConfigSize.BytesPerMb;
+
+    [ConfigField("语音下载及转换后的单条音频大小上限，按 MB 填写，例如 80 表示 80 MB。", Label = "单条音频大小上限（MB）", Min = 1024d / ConfigSize.BytesPerMb)]
+    public decimal MaxAudioMb { get => _maxAudioMb ?? ConfigSize.ToMb(_legacyMaxAudioBytes); set => _maxAudioMb = value; }
+    [TomlInclude, TomlIgnore(Condition = TomlIgnoreCondition.WhenWriting)]
+    internal long MaxAudioBytes { get => ConfigSize.ToBytes(MaxAudioMb); set => _legacyMaxAudioBytes = value; }
 
     [ConfigField("SILK 解码或 FFmpeg 转换允许的最长时长。", Label = "音频转换时长上限（秒）", Min = 1, Max = 600)]
     public int MaxAudioSeconds { get; set; } = 180;
@@ -166,24 +173,24 @@ public sealed class ResourcesSection
     [ConfigField("OGG、M4A 等音频转 WAV 使用的 FFmpeg 路径；WAV、MP3 和 QQ SILK 不需要 FFmpeg。", Label = "音频 FFmpeg 路径")]
     public string AudioFfmpegPath { get; set; } = "ffmpeg";
 
-    [ConfigField("下载并上传给模型的单条视频大小上限。", Label = "单条视频大小上限（字节）", Min = 1024)]
-    public long MaxVideoBytes { get; set; } = 16 * 1024 * 1024;
+    [ConfigField("下载并上传给模型的单条视频大小上限，按 MB 填写。", Label = "单条视频大小上限（MB）", Min = 1024d / ConfigSize.BytesPerMb)]
+    public decimal MaxVideoMb { get => _maxVideoMb ?? ConfigSize.ToMb(_legacyMaxVideoBytes); set => _maxVideoMb = value; }
+    [TomlInclude, TomlIgnore(Condition = TomlIgnoreCondition.WhenWriting)]
+    internal long MaxVideoBytes { get => ConfigSize.ToBytes(MaxVideoMb); set => _legacyMaxVideoBytes = value; }
 
-    /// <summary>单张图片最大字节，超出会被丢弃。</summary>
-    [ConfigField("超过大小上限的图片将被丢弃。", Label = "单张图片大小上限（字节）", Min = 1)]
-    public long MaxImageBytes { get; set; } = 8 * 1024 * 1024;
+    [ConfigField("超过大小上限的图片将被丢弃，按 MB 填写。", Label = "单张图片大小上限（MB）", Min = 1d / ConfigSize.BytesPerMb)]
+    public decimal MaxImageMb { get => _maxImageMb ?? ConfigSize.ToMb(_legacyMaxImageBytes); set => _maxImageMb = value; }
+    [TomlInclude, TomlIgnore(Condition = TomlIgnoreCondition.WhenWriting)]
+    internal long MaxImageBytes { get => ConfigSize.ToBytes(MaxImageMb); set => _legacyMaxImageBytes = value; }
 
-    /// <summary>读取文本类文件的最大字节。</summary>
-    [ConfigField("读取文本类文件的最大字节数。", Label = "文本文件读取上限（字节）", Min = 1)]
-    public long MaxInlineTextBytes { get; set; } = 512 * 1024;
+    /// <summary>文本读取与摘录的内置上限，不在配置文件中暴露。</summary>
+    internal long MaxInlineTextBytes { get; set; } = 512 * 1024;
 
     /// <summary>单文件最多塞进 prompt 的字符数（超出截断）。</summary>
-    [ConfigField("单个文件写入提示词的最大字符数，超出时截断。", Label = "文件摘录字符上限", Min = 1)]
-    public int MaxFileExcerptChars { get; set; } = 16000;
+    internal int MaxFileExcerptChars { get; set; } = 16000;
 
     /// <summary>会被识别为文本类的扩展名。</summary>
-    [ConfigField("会作为文本读取的文件扩展名，不包含开头的点。", Label = "文本文件扩展名")]
-    public List<string> InlineTextExtensions { get; set; } =
+    internal List<string> InlineTextExtensions { get; set; } =
     [
         "txt", "md", "json", "csv", "log", "xml",
         "yml", "yaml", "ini", "toml", "html", "htm",
@@ -200,8 +207,7 @@ public sealed class ResourcesSection
     public int CacheMaxAgeDays { get; set; } = 7;
 
     /// <summary>引用/合并转发递归展开深度。</summary>
-    [ConfigField("递归展开引用消息和合并转发的最大层数。", Label = "引用与转发展开深度", Min = 0)]
-    public int RecursiveDepth { get; set; } = 3;
+    internal int RecursiveDepth { get; set; } = 3;
 
     /// <summary>下载图片和文件的 HTTP 超时（秒）。不在配置文件中暴露。</summary>
     internal int DownloadTimeoutSeconds { get; set; } = 60;
@@ -245,8 +251,7 @@ public sealed class BehaviourSection
     [ConfigField("聊天模式两条消息之间的基础间隔，实际还会按下一条的字数增加模拟打字时间（最多再加 3 秒）；0 表示不等待。", Label = "聊天模式发送间隔（毫秒）", Min = 0, Max = 10000)]
     public int ChatMessageDelayMs { get; set; } = 800;
 
-    [ConfigField("合并转发聊天记录中单条消息的最大字数，超出时按段落和句子拆成多条。", Label = "聊天记录单条字数", Min = 50)]
-    public int ForwardNodeMaxChars { get; set; } = 600;
+    internal int ForwardNodeMaxChars { get; set; } = 600;
 
     /// <summary>群聊回复时是否使用引用回复。</summary>
     [ConfigField("在群聊中引用用户原消息回复，折叠消息除外。", Label = "群聊引用回复")]
@@ -328,24 +333,6 @@ public sealed class ToolUseSection
     public PluginToolSection PluginTools { get; set; } = new();
     [ConfigField("⚠️ 让模型调用本机或远程的 MCP 服务，有安全风险，默认关闭。", Label = "MCP 工具")]
     public McpSection Mcp { get; set; } = new();
-    [ConfigField("浏览器操作、连续读网页这类多步任务中，清理过时的工具结果、过长时压缩进度，并允许长任务使用更多轮数。", Label = "长任务上下文")]
-    public ToolContextSection Context { get; set; } = new();
-}
-
-public sealed class ToolContextSection
-{
-    [ConfigField("关闭后工具结果一直完整保留在本轮请求里，直到轮数用完。", Label = "启用上下文管理")]
-    public bool Enabled { get; set; } = true;
-    [ConfigField("本轮还没清理的工具结果累计超过这么多字时，清除较早的大结果（浏览器快照、网页正文等），只保留最近几个。", Label = "清理阈值（字）", Min = 1000)]
-    public int ClearAfterChars { get; set; } = 60_000;
-    [ConfigField("清理时保留最近这么多个工具结果不动。", Label = "保留最近结果数", Min = 1, Max = 20)]
-    public int KeepRecentResults { get; set; } = 3;
-    [ConfigField("一次能清掉的量少于这么多字时先不清：每次清理都会让此后的前缀缓存失效一次，量太少不划算。", Label = "每次至少清理（字）", Min = 0)]
-    public int ClearAtLeastChars { get; set; } = 20_000;
-    [ConfigField("清理后本轮工具记录仍超过这么多字时，让模型把已完成的步骤总结成一段再继续；0 表示不压缩。", Label = "压缩阈值（字）", Min = 0)]
-    public int CompactAfterChars { get; set; } = 150_000;
-    [ConfigField("模型用 send_message 告知用户这是耗时任务后，本轮工具调用轮数上限提高到这个值；普通对话仍按“工具调用轮数上限”。", Label = "长任务轮数上限", Min = 1, Max = 100)]
-    public int LongTaskMaxRounds { get; set; } = 60;
 }
 
 public sealed class PluginApiSection
@@ -432,12 +419,18 @@ public sealed class McpServerEntry
 
 public sealed class TavilySection
 {
+    private string[] _apiKey = [];
     /// <summary>留空时不注册网络搜索工具，也不向模型透露该能力。</summary>
-    [ConfigField("填写后向模型提供搜索工具；留空不启用。", Label = "Tavily API 密钥", Type = "password")]
-    public string ApiKey { get; set; } = "";
+    [ConfigField("输入一个 key 后按回车添加，可填写多个，按顺序使用。认证失效会持久标记并跳过；限流按 Retry-After 冷却（默认 60 秒），额度耗尽暂停一天。更新 key 后自动作为新 key 使用；留空不启用。", Label = "Tavily API 密钥（可多个）", Placeholder = "输入 key 后按回车添加")]
+    [TomlSingleOrArray]
+    public string[] ApiKey
+    {
+        get => _apiKey;
+        set => _apiKey = (value ?? []).SelectMany(key => ConfigValues.Split(key, StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToArray();
+    }
+    internal string[] ApiKeys => ApiKey;
 
-    [ConfigField("单次搜索返回的最大结果数。", Label = "搜索结果数量", Min = 1, Max = 5)]
-    public int MaxResults { get; set; } = 5;
+    internal int MaxResults { get; set; } = 5;
 
     [ConfigField("basic：基础搜索；advanced：深度搜索。", Label = "搜索深度", Options = new[] { "basic", "advanced" })]
     public string SearchDepth { get; set; } = "basic";
@@ -453,26 +446,24 @@ public sealed class NetworkSection
 
 public sealed class HttpFetchSection
 {
-    [ConfigField("file模式的单个文件下载上限；临时文件由宿主一小时后清理。", Label = "最大文件下载字节数", Min = 1024, Max = 50000000)]
-    public int MaxFileBytes { get; set; } = 20_000_000;
+    private decimal? _maxFileMb;
+    private int _legacyMaxFileBytes = 20 * (int)ConfigSize.BytesPerMb;
+    [ConfigField("file 模式的单个文件下载上限，按 MB 填写；临时文件由宿主一小时后清理。", Label = "单个文件下载上限（MB）", Min = 1024d / ConfigSize.BytesPerMb, Max = 50)]
+    public decimal MaxFileMb { get => _maxFileMb ?? ConfigSize.ToMb(_legacyMaxFileBytes); set => _maxFileMb = value; }
+    [TomlInclude, TomlIgnore(Condition = TomlIgnoreCondition.WhenWriting)]
+    internal int MaxFileBytes { get => checked((int)ConfigSize.ToBytes(MaxFileMb)); set => _legacyMaxFileBytes = value; }
     [ConfigField("允许模型通过GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS访问公网接口和网页，支持请求头及请求体；不会执行页面脚本。", Label = "启用 HTTP 请求")]
     public bool Enabled { get; set; } = true;
     [ConfigField("单次读取超时秒数。", Label = "读取超时秒数", Min = 5, Max = 120)]
     public int TimeoutSeconds { get; set; } = 20;
-    [ConfigField("GET/HEAD/OPTIONS 遇到连接失败、超时、DNS 或 TLS 失败、408/429/5xx 时的总尝试次数；写入请求不自动重试。", Label = "临时错误尝试次数", Min = 1, Max = 5)]
-    public int RetryAttempts { get; set; } = 3;
-    [ConfigField("重试前等待的毫秒数，第 N 次重试等待 N 倍。", Label = "重试间隔毫秒", Min = 0, Max = 10000)]
-    public int RetryDelayMs { get; set; } = 800;
-    [ConfigField("限制下载体积，超过限制时返回工具错误。", Label = "最大下载字节数", Min = 1024, Max = 2097152)]
-    public int MaxBytes { get; set; } = 524288;
-    [ConfigField("返回给模型的文本字符数上限，超过时截断。", Label = "最大文本字符数", Min = 100, Max = 40000)]
-    public int MaxTextChars { get; set; } = 12000;
-    [ConfigField("正文超过最大文本字符数时，通过独立且不带工具的默认模型请求摘要，再返回主对话。摘要失败时截断原文。", Label = "长文本先摘要")]
+    internal int RetryAttempts { get; set; } = 3;
+    internal int RetryDelayMs { get; set; } = 800;
+    internal int MaxBytes { get; set; } = 524288;
+    internal int MaxTextChars { get; set; } = 12000;
+    [ConfigField("正文超过 12000 字时，通过独立且不带工具的默认模型请求摘要，再返回主对话。摘要失败时截断原文。", Label = "长文本先摘要")]
     public bool SummarizeLongText { get; set; } = true;
-    [ConfigField("单次独立摘要的原文输入上限；超出部分不发送给模型。", Label = "摘要输入字符上限", Min = 1000, Max = 100000)]
-    public int SummaryInputChars { get; set; } = 40000;
-    [ConfigField("将网页中的公网图片 URL 和替代文字返回给模型，不执行脚本，不自动下载图片。", Label = "提取网页图片链接")]
-    public bool ExtractImages { get; set; } = true;
+    internal int SummaryInputChars { get; set; } = 40000;
+    internal bool ExtractImages { get; set; } = true;
 }
 
 public sealed class TimerToolSection
@@ -513,8 +504,7 @@ public sealed class MemoryToolSection
     public bool DailyReview { get; set; }
     [ConfigField("单个记忆本最多保存的条目数。", Label = "记忆本条目上限", Min = 1, Max = 200)]
     public int MaxEntries { get; set; } = 50;
-    [ConfigField("单条记忆的最大字数。", Label = "单条记忆字数上限", Min = 20, Max = 1000)]
-    public int MaxEntryChars { get; set; } = 200;
+    internal int MaxEntryChars { get; set; } = 200;
 }
 
 public sealed class OwnerPromptSection
@@ -561,9 +551,7 @@ public sealed class ImageGenerationSection
 
 public sealed class CustomSkillSection
 {
-    [ConfigField("关闭时不提供技能目录和 skill 工具。技能本身在 Dashboard 的“AI 技能”页面管理。", Label = "启用自定义技能")]
     public bool Enabled { get; set; } = true;
-    [ConfigField("旧版写法，只用于迁移：启动时把这里的技能搬到 data/skills 目录，之后请在 Dashboard 的“AI 技能”页面管理。", Label = "旧版技能列表（已迁移）")]
     public List<CustomSkillEntry> Entries { get; set; } = [];
 }
 

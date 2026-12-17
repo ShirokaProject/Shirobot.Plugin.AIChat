@@ -137,6 +137,13 @@ if (args.Contains("--image-api-offline")) { await ImageApiOfflineChecks.RunAsync
 
 if (args.Contains("--nudge-reply-offline")) { await NudgeReplyChecks.RunAsync(); return; }
 
+if (args.Contains("--fallback-keys-offline")) { await MultipleFallbackChecks.RunAsync(); await TavilyKeyChecks.RunAsync(); return; }
+
+if (args is ["--published-config-offline", var publishedDll]) { ConfigSurfaceChecks.PublishedConfigLoadsWithHostSerializer(publishedDll); return; }
+
+ConfigSurfaceChecks.Run();
+if (args.Contains("--config-offline")) return;
+
 // Verify the same initialization/application contract used by Dashboard and the host watcher.
 {
     var root = Path.Combine(Path.GetTempPath(), "aichat-config-" + Guid.NewGuid().ToString("N"));
@@ -213,7 +220,7 @@ if (args.Contains("--live-qq-fetch"))
 var options = new TomlSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 var template = (string)typeof(AiChatPlugin).GetField("DefaultConfigTemplate", BindingFlags.NonPublic | BindingFlags.Static)!.GetRawConstantValue()!;
 var config = TomlSerializer.Deserialize<PluginConfig>(template, options)!;
-Check(config.ToolUse.Tavily is { ApiKey: "" } && config.History.CompactPrompt == HistorySection.DefaultCompactPrompt,
+Check(config.ToolUse.Tavily is { ApiKey.Length: 0 } && config.History.CompactPrompt == HistorySection.DefaultCompactPrompt,
     "Default template must deserialize nested tool config and compact prompt.");
 Check(!config.Behaviour.ReplyToNudge && !new PluginConfig().Behaviour.ReplyToNudge &&
     TomlSerializer.Deserialize<PluginConfig>("[behaviour]\nreply_to_nudge = true", options)!.Behaviour.ReplyToNudge,
@@ -225,12 +232,12 @@ Check(config.ToolUse.ImageGen.PromptInstructions == "" &&
 Check(typeof(PluginConfig).GetProperty("Tavily") is null, "Root config must not expose the removed legacy Tavily section.");
 var toolsConfig = new PluginConfig();
 toolsConfig.ToolUse.HttpFetch.Enabled = false;
-toolsConfig.ToolUse.Tavily.ApiKey = "test";
+toolsConfig.ToolUse.Tavily.ApiKey = ["test"];
 using (var registry = ChatToolRegistry.Create(toolsConfig)) Check(registry.HasTools, "Nested Tavily must register.");
-toolsConfig.ToolUse.Tavily.ApiKey = "";
+toolsConfig.ToolUse.Tavily.ApiKey = [];
 using (var registry = ChatToolRegistry.Create(toolsConfig)) Check(!registry.HasTools, "Tavily without an API key must not register.");
 toolsConfig.ToolUse.Enabled = false;
-toolsConfig.ToolUse.Tavily.ApiKey = "test";
+toolsConfig.ToolUse.Tavily.ApiKey = ["test"];
 using (var registry = ChatToolRegistry.Create(toolsConfig)) Check(!registry.HasTools && registry.SystemPrompt == "", "Disabled tools must not advertise capabilities.");
 Console.WriteLine("PASS: TOML template, nested Tavily config, removed legacy entry and tool disable");
 
@@ -1513,6 +1520,8 @@ await DisabledToolCommandChecks.RunAsync();
     Console.WriteLine("PASS: tool-loaded images join the current user message");
 }
 await CacheStabilityChecks.RunAsync();
+await MultipleFallbackChecks.RunAsync();
+await TavilyKeyChecks.RunAsync();
 await ToolExecutionChecks.RunAsync();
 await ConcurrentTurnChecks.RunAsync();
 await McpLeaseChecks.RunAsync();

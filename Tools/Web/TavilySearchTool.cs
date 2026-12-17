@@ -5,9 +5,9 @@ using ShiroBot.SDK.Abstractions;
 
 namespace ShiroBot.AiChatPlugin.Tools.Web;
 
-internal sealed class TavilySearchTool(TavilySection config, string httpProxy) : IReadOnlyChatTool
+internal sealed class TavilySearchTool(TavilySection config, string httpProxy, TavilyKeyPool? keys = null) : IReadOnlyChatTool
 {
-    private readonly TavilySearchClient _client = new(config, httpProxy);
+    private readonly TavilySearchClient _client = new(config, httpProxy, keys: keys);
     public bool IsConcurrencySafe(string arguments) => true;
     public int MaxCallsPerTurn => int.MaxValue;
     public string SystemPrompt => "遇到不熟悉、不确定、缺少依据的人物、角色、名称、作品或事实时，尽量先用 tavily_search 搜索核实，不要仅凭名字猜测；无需等待用户明确说联网。已有充分上下文的简单问题可直接回答。涉及最新信息时也应搜索。" +
@@ -54,7 +54,7 @@ internal sealed class TavilySearchTool(TavilySection config, string httpProxy) :
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            BotLog.Warning($"[AiChat] Tavily search failed: {ex.Message}");
+            BotLog.Warning($"[AiChat] Tavily search failed: {ex.GetType().Name}");
             return "Web search failed.";
         }
     }

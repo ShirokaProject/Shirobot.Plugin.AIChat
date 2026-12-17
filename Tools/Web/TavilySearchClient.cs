@@ -10,14 +10,16 @@ internal sealed class TavilySearchClient : IDisposable
 {
     private readonly TavilySection _config;
     private readonly HttpClient _http;
+    private readonly TavilyKeyPool _keys;
 
-    public TavilySearchClient(TavilySection config, string httpProxy, HttpMessageHandler? handler = null)
+    public TavilySearchClient(TavilySection config, string httpProxy, HttpMessageHandler? handler = null, TavilyKeyPool? keys = null)
     {
         _config = config;
         _http = new HttpClient(handler ?? HttpProxy.CreateHandler(httpProxy));
+        _keys = keys ?? new TavilyKeyPool();
     }
 
-    public bool IsConfigured => !string.IsNullOrWhiteSpace(_config.ApiKey);
+    public bool IsConfigured => _config.ApiKeys.Length > 0;
 
     public async Task<string> SearchAsync(string query, CancellationToken ct, bool includeImages = false)
     {
@@ -25,9 +27,7 @@ internal sealed class TavilySearchClient : IDisposable
         var maxResults = Math.Clamp(_config.MaxResults, 1, 5);
         BotLog.Info($"[AiChat][Tavily] 开始搜索: query={query}, depth={searchDepth}, max_results={maxResults}");
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.tavily.com/search");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.ApiKey);
-        request.Content = new StringContent(PluginJson.Serialize(new
+        var payload = PluginJson.Serialize(new
         {
             query,
             search_depth = searchDepth,
@@ -36,16 +36,35 @@ internal sealed class TavilySearchClient : IDisposable
             include_image_descriptions = includeImages,
             include_answer = false,
             include_raw_content = false
-        }), Encoding.UTF8, "application/json");
-
-        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        });
+        foreach (var key in _config.ApiKeys)
         {
-            BotLog.Warning($"[AiChat][Tavily] 搜索失败: HTTP {(int)response.StatusCode}。");
-            return $"Tavily search failed: HTTP {(int)response.StatusCode}.";
+            ct.ThrowIfCancellationRequested();
+            if (!_keys.IsAvailable(key)) continue;
+            using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.tavily.com/search");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+            var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (response.IsSuccessStatusCode) return FormatResults(body, includeImages);
+            var status = (int)response.StatusCode;
+            if (status is 401 or 402 or 403 or 429 or 432 or 433 or 434 || status >= 500)
+            {
+                var retryAfter = response.Headers.RetryAfter?.Delta ??
+                    (response.Headers.RetryAfter?.Date is { } date ? date - _keys.Clock() : (TimeSpan?)null);
+                _keys.MarkUnavailable(key, status, retryAfter);
+                BotLog.Warning($"[AiChat][Tavily] 密钥返回 HTTP {status}，已标记失效或冷却，尝试下一个。");
+                continue;
+            }
+            BotLog.Warning($"[AiChat][Tavily] 搜索失败: HTTP {status}。");
+            return $"Tavily search failed: HTTP {status}.";
         }
+        ct.ThrowIfCancellationRequested();
+        return "Tavily search unavailable: all configured API keys are invalid or cooling down. Do not retry immediately.";
+    }
 
+    private static string FormatResults(string body, bool includeImages)
+    {
         using var document = JsonDocument.Parse(body);
         var results = document.RootElement.TryGetProperty("results", out var value) ? value : default;
         var lines = new List<string>();

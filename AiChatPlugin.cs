@@ -33,7 +33,7 @@ namespace ShiroBot.AiChatPlugin;
     Version = "1.4.16",
     GithubRepo = "ShirokaProject/Shirobot.Plugin.AIChat",
     IsPluginSingleFile = true,
-    SharedAssemblies = "ShiroBot.Model.QQ")]
+    SharedAssemblies = "ShiroBot.Model.QQ;Tomlyn")]
 public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<PluginConfig>
 {
     private PluginConfig _config = new();
@@ -72,6 +72,7 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
     /// <summary>冷却等待超过这个时间就不再补判，避免回复很久以前的消息。</summary>
     private static readonly TimeSpan MaxProactiveDeferral = TimeSpan.FromMinutes(2);
     private ChatToolRegistry _tools = new();
+    private Tools.Web.TavilyKeyPool? _tavilyKeys;
     private SkillStore _skillStore = null!;
     private McpHub? _mcp;
     /// <summary>当前 MCP 配置的快照，配置没变时热重载不重启 MCP 进程。</summary>
@@ -100,7 +101,9 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
     {
         cancellationToken.ThrowIfCancellationRequested();
         EnsureDefaultConfigTemplate();
+        MigrateSizeConfig(context);
         _config = context.Load<PluginConfig>();
+        MigrateTavilyKeyConfig(context, _config);
         return Task.FromResult<object>(_config);
     }
 
@@ -108,6 +111,7 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
         PluginConfig previous, PluginConfig current, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        MigrateTavilyKeyConfig(Context.Config, current);
         _config = current;
         ApplyConfigDerivatives(initial: false);
         await FetchAndMergeProviderModelsAsync().ConfigureAwait(false);

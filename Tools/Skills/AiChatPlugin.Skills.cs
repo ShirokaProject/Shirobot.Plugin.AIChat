@@ -4,14 +4,14 @@ using ShiroBot.SDK.Dashboard;
 
 namespace ShiroBot.AiChatPlugin;
 
-/// <summary>Dashboard 的“AI 技能”页面：网页在 Web/skills，操作都经过这里校验后写入 data/skills。</summary>
+/// <summary>Dashboard 的“自定义Skill”页面：网页在 Web/skills，操作都经过这里校验后写入 data/skills。</summary>
 public sealed partial class AiChatPlugin
 {
     /// <summary>技能关闭时不提供任何环境变量，占位符不会被替换。</summary>
     private SkillEnv CurrentSkillEnv() => _config.ToolUse.Enabled && _config.Skills.Enabled ? _skillStore.Env : SkillEnv.Empty;
 
     private void RegisterSkillsPage() =>
-        Context.Dashboard.AddWebPage("skills", "AI 技能", new DashboardWebPage(typeof(AiChatPlugin).Assembly, "web/skills/")
+        Context.Dashboard.AddWebPage("skills", "自定义Skill", new DashboardWebPage(typeof(AiChatPlugin).Assembly, "web/skills/")
         {
             Icon = "menu_book",
             Description = "新建、编辑和导入 SKILL.md 技能",

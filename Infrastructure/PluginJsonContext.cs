@@ -4,6 +4,7 @@ using ShiroBot.AiChatPlugin.Conversation;
 using ShiroBot.AiChatPlugin.Tools.Memory;
 using ShiroBot.AiChatPlugin.Resources;
 using ShiroBot.AiChatPlugin.OpenAi;
+using ShiroBot.AiChatPlugin.Tools.Web;
 using ShiroBot.AiChatPlugin.Tools.Timers;
 using ShiroBot.AiChatPlugin.UserState;
 
@@ -11,6 +12,7 @@ namespace ShiroBot.AiChatPlugin;
 
 [JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Metadata)]
 [JsonSerializable(typeof(PluginConfig))]
+[JsonSerializable(typeof(Dictionary<string, TavilyKeyState>))]
 [JsonSerializable(typeof(ChatTurn))]
 [JsonSerializable(typeof(DownloadedFile))]
 [JsonSerializable(typeof(ConversationMetadata))]

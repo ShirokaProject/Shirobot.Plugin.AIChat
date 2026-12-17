@@ -9,6 +9,9 @@ using ShiroBot.AiChatPlugin.Tools.Memory;
 using ShiroBot.AiChatPlugin.Tools.Timers;
 using ShiroBot.AiChatPlugin.Usage;
 using ShiroBot.SDK.Abstractions;
+using ShiroBot.SDK.Config;
+using Tomlyn;
+using Tomlyn.Model;
 
 namespace ShiroBot.AiChatPlugin;
 
@@ -29,6 +32,39 @@ public sealed partial class AiChatPlugin
         BotLog.Info($"[AiChat] 已生成默认配置模板: {configPath}");
     }
 
+    /// <summary>Dashboard 直接读取 TOML；把旧字符串转换为列表，保留同一字段及密钥顺序。</summary>
+    internal static void MigrateTavilyKeyConfig(IConfigContext context, PluginConfig config)
+    {
+        if (!File.Exists(context.ConfigPath)) return;
+        var raw = TomlSerializer.Deserialize<TomlTable>(File.ReadAllText(context.ConfigPath));
+        if (raw?.TryGetValue("tool_use", out var toolUse) == true && toolUse is TomlTable tools &&
+            tools.TryGetValue("tavily", out var tavily) && tavily is TomlTable section &&
+            section.TryGetValue("api_key", out var value) && value is string)
+            context.SetValue("tool_use.tavily.api_key", config.ToolUse.Tavily.ApiKey);
+    }
+
+    /// <summary>先迁移再加载，防止宿主补齐 MB 默认值时盖过原有的大小限制。</summary>
+    internal static void MigrateSizeConfig(IConfigContext context)
+    {
+        if (!File.Exists(context.ConfigPath)) return;
+        var raw = TomlSerializer.Deserialize<TomlTable>(File.ReadAllText(context.ConfigPath));
+        if (raw is null) return;
+        if (raw.TryGetValue("resources", out var resources) && resources is TomlTable limits)
+            foreach (var media in new[] { "audio", "video", "image" })
+                Migrate(limits, "resources", $"max_{media}_bytes", $"max_{media}_mb");
+        if (raw.TryGetValue("tool_use", out var toolUse) && toolUse is TomlTable tools &&
+            tools.TryGetValue("http_fetch", out var httpFetch) && httpFetch is TomlTable http)
+            Migrate(http, "tool_use.http_fetch", "max_file_bytes", "max_file_mb");
+
+        void Migrate(TomlTable table, string section, string oldKey, string newKey)
+        {
+            if (table.ContainsKey(newKey) || !table.TryGetValue(oldKey, out var value) || value is not long bytes) return;
+            // 旧版内置的 20 MB 下载默认值换成整洁的 20；自定义限制精确换算。
+            var mb = section == "tool_use.http_fetch" && bytes == 20_000_000 ? 20m : ConfigSize.ToMb(bytes);
+            context.SetValue($"{section}.{newKey}", mb);
+        }
+    }
+
     private const string DefaultConfigTemplate = """
         # ═══════════════════════════════════════════════════════════════
         # AiChat 插件配置
@@ -37,7 +73,7 @@ public sealed partial class AiChatPlugin
         [default]
         # 默认模型名（需在 [[models]] 或 provider fetch 中存在）
         model = "gpt-4o-mini"
-        # 对话或历史压缩失败时使用的备用模型（支持 provider-model）；留空禁用
+        # 失败时依次尝试的备用模型（支持 provider-model），多个用逗号分隔，如 "openai-gpt-4o, deepseek-deepseek-chat"；留空禁用
         fallback_model = ""
         # 默认 system prompt。保持稳定以提高上游前缀缓存命中率；动态时间和会话信息会附在每次请求的用户消息之后。
         default_prompt = "你是一个乐于助人的助手。"
@@ -64,18 +100,12 @@ public sealed partial class AiChatPlugin
         # 历史估算 Token 预算：超过 75% 时在回复后并入历史摘要，超过 100% 时在回复前压缩；
         # 压缩后保留的原文、分块大小和摘要长度上限都按它推算。不要超过聊天模型的上下文窗口
         max_tokens = 180000
-        # 会话闲置多少分钟后，历史超过 idle_compact_tokens 时在后台提前压缩；0 表示关闭
+        # 会话闲置多少分钟后，历史超过 80000 Token 时在后台提前压缩，保留最近 24000 Token 原文；0 表示关闭
         idle_compact_minutes = 60
-        idle_compact_tokens = 80000
-        # 闲置压缩后保留的最近原文 Token
-        idle_compact_keep_tokens = 24000
         # 压缩前把原文追加到会话归档，模型可以用 search_history 查回原话；#clear 时一起删除
         archive_compacted = true
         # 归档保留天数；0 表示永久保留
         archive_retention_days = 90
-        # search_history 一次最多返回的条数和总字数
-        archive_search_max_results = 30
-        archive_search_max_chars = 20000
         # 后续请求中重新发送图片的最近用户轮次数；0 表示只保留文字摘要
         image_memory_turns = 1
         # 群聊被 @ 或 #ai 时附带最近多少条群消息（优先用适配器历史消息接口；仅本次请求，不写入历史）；0 表示不附带
@@ -86,24 +116,16 @@ public sealed partial class AiChatPlugin
         compact_prompt = "你负责维护聊天机器人在这个会话中的历史摘要。把【已有历史摘要】和【新增对话】合并成更新后的完整摘要，只输出摘要本身，不要回复对话。\n按以下分类用简短条目记录，没有内容的分类省略：\n人物：每个人的称呼和 ID、身份、偏好、提到的个人信息\n事实与约定：已确认的事实、做出的决定、对机器人的要求或设定\n进行中：未完成的话题、待办、答应过的事\n近期话题：最近聊过的主要内容，每项一句话\n保留名字、数字、时间等具体细节，删除寒暄和已经过时的内容。"
 
         [resources]
-        # 音频下载及转换后的单条大小上限；Gemini 默认支持音频输入
-        max_audio_bytes = 10485760
+        # 音频下载及转换后的单条大小上限（MB）；Gemini 默认支持音频输入
+        max_audio_mb = 10
         # SILK 解码或 FFmpeg 转换的最长时长
         max_audio_seconds = 180
         # OGG、M4A 等格式转 WAV 使用；WAV、MP3 和 QQ SILK 不需要 FFmpeg
         audio_ffmpeg_path = "ffmpeg"
-        # 单条视频大小上限；Gemini 默认支持视频输入，上游须支持 video_url
-        max_video_bytes = 16777216
-        # 单张图片最大字节
-        max_image_bytes = 8388608
-        # 读取文本类文件的最大字节
-        max_inline_text_bytes = 524288
-        # 单个文件写入提示词的最大字符数，超出截断
-        max_file_excerpt_chars = 16000
-        # 作为文本读取的文件扩展名（不含点）；不写使用内置列表（txt、md、json、代码文件等），例如：
-        # inline_text_extensions = ["txt", "md", "json", "py"]
-        # 递归展开引用消息和合并转发的最大层数
-        recursive_depth = 3
+        # 单条视频大小上限（MB）；Gemini 默认支持视频输入，上游须支持 video_url
+        max_video_mb = 16
+        # 单张图片大小上限（MB）
+        max_image_mb = 8
         # 缓存保留天数；小于等于 0 表示不按时间清理
         cache_max_age_days = 7
 
@@ -127,8 +149,6 @@ public sealed partial class AiChatPlugin
         chat_max_messages = 3
         # 聊天模式消息间的基础间隔（毫秒），另按字数增加模拟打字时间
         chat_message_delay_ms = 800
-        # 合并转发中单条消息的最大字数
-        forward_node_max_chars = 600
         # 群聊回复时是否使用引用回复
         reply_with_quote = true
         # 群聊回复时 @ 原消息发送者；可与引用回复同时开启，私聊不添加 @
@@ -151,32 +171,20 @@ public sealed partial class AiChatPlugin
         # 独立查询工具的并发数（1-16），修改状态的工具保留顺序
         max_parallel_calls = 4
 
-        [skills]
-        enabled = true
-        # 技能保存在插件目录 data/skills/<名称>/SKILL.md，在 Dashboard 的“AI 技能”页面新建、编辑、导入 SKILL.md。
-        # 旧版写在这里的 [[skills.entries]] 会在启动时自动迁移过去，迁移后可以删掉。
-
         [tool_use.tavily]
-        # Tavily API key。填写后启用网络搜索；留空时不会向模型暴露搜索工具。
-        api_key = ""
-        # 单次搜索返回的最大结果数（1-5）
-        max_results = 5
+        # Tavily API key 列表，例如 ["tvly-key1", "tvly-key2"]；Dashboard 中输入后按回车添加。失效 key 会持久跳过；空列表禁用。
+        api_key = []
         # 搜索深度: basic / advanced
         search_depth = "basic"
 
         [tool_use.http_fetch]
+        # 单个文件下载上限（MB）
+        max_file_mb = 20
         # 读取 HTTP/HTTPS 网页或文本直链
         enabled = true
         # 单次请求超时（秒）；顺序读取多个页面受全局 max_rounds 限制
         timeout_seconds = 20
-        # GET/HEAD/OPTIONS 遇到连接失败、超时、DNS/TLS 失败、408/429/5xx 时的总尝试次数（1-5）；写入请求不自动重试
-        retry_attempts = 3
-        retry_delay_ms = 800
-        max_bytes = 524288
-        max_text_chars = 12000
         summarize_long_text = true
-        summary_input_chars = 40000
-        extract_images = true
 
         [tool_use.timer_tool]
         # 到指定时间使用默认模型生成消息并 @ 请求者
@@ -203,19 +211,6 @@ public sealed partial class AiChatPlugin
         allow_mention_others = false
         # 一次性提醒停机/暂停超过这么久（分钟）才轮到推送时不再补发，标记为已错过
         missed_grace_minutes = 60
-
-        [tool_use.context]
-        # 浏览器操作、连续读网页这类多步任务的上下文管理（一轮请求内部）
-        enabled = true
-        # 本轮未清理的工具结果累计超过这么多字时，清除较早的大结果，只保留最近几个
-        clear_after_chars = 60000
-        keep_recent_results = 3
-        # 一次能清掉的量少于这么多字时先不清（每次清理都会让此后的前缀缓存失效一次）
-        clear_at_least_chars = 20000
-        # 清理后仍超过这么多字时，把已完成步骤总结成一段再继续；0 表示不压缩
-        compact_after_chars = 150000
-        # 模型用 send_message 告知用户是耗时任务后，本轮轮数上限提高到这个值
-        long_task_max_rounds = 60
 
         [tool_use.mcp]
         # ⚠️ 风险提示：MCP 工具运行在机器人所在电脑或远程服务上，可能读写文件、执行命令、访问网络或账号；
@@ -250,7 +245,6 @@ public sealed partial class AiChatPlugin
         # 每天本地 0 点用默认模型整理记忆本，删除过时/重复条目；需同时开启 enabled
         daily_review = false
         max_entries = 50
-        max_entry_chars = 200
 
         [tool_use.image_gen]
         enabled = false
@@ -389,6 +383,7 @@ public sealed partial class AiChatPlugin
             _usage = new UsageStats(Path.Combine(pluginRoot, "usage-stats.json"));
             _activity = new ConversationActivity(Path.Combine(pluginRoot, "data", "conversation-activity.json"));
             _skillStore = new SkillStore(Path.Combine(pluginRoot, "data", "skills"));
+            _tavilyKeys = new Tools.Web.TavilyKeyPool(Path.Combine(pluginRoot, "data", "tavily-key-state.json"));
             // 页面上改了技能后只替换 skill 工具，不重建其他工具，进行中的对话不受影响。
             _skillStore.Changed += () =>
             {
@@ -421,7 +416,7 @@ public sealed partial class AiChatPlugin
         var migratedSkills = _skillStore.MigrateLegacy(_config.Skills.Entries);
         if (migratedSkills > 0)
             BotLog.Info($"[AiChat] 已把 config.toml 中的 {migratedSkills} 个技能迁移到 {_skillStore.DirectoryPath}，之后在 Dashboard 的技能页面管理；配置文件里的 [[skills.entries]] 可以删掉。");
-        _tools = ChatToolRegistry.Create(_config, SummarizeFetchedPageAsync, _skillStore.All, CurrentSkillEnv);
+        _tools = ChatToolRegistry.Create(_config, SummarizeFetchedPageAsync, _skillStore.All, CurrentSkillEnv, _tavilyKeys);
         UpdateMcpHub();
         _ = _cache.CleanupAsync();
 

@@ -272,7 +272,7 @@ internal sealed class HttpFetchTool : IReadOnlyChatTool
         var mime = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
         if (!saveFile && mime is not null && !mime.StartsWith("text/") && mime is not ("application/json" or "application/xml" or "application/xhtml+xml") && !mime.EndsWith("+json") && !mime.EndsWith("+xml"))
             throw new InvalidOperationException($"Unsupported content type: {mime}. Only webpages and text documents can be read.");
-        var maxBytes = saveFile ? Math.Clamp(_config.MaxFileBytes, 1024, 50_000_000) : Math.Clamp(_config.MaxBytes, 1024, 2097152);
+        var maxBytes = saveFile ? Math.Clamp(_config.MaxFileBytes, 1024, 50 * (int)ConfigSize.BytesPerMb) : Math.Clamp(_config.MaxBytes, 1024, 2097152);
         if (response.Content.Headers.ContentLength > maxBytes) throw new InvalidOperationException("Page exceeds the download size limit.");
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var buffer = new MemoryStream();
