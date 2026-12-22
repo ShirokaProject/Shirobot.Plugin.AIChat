@@ -1,11 +1,13 @@
 using System.Diagnostics;
 using System.Text.Json;
 using ShiroBot.AiChatPlugin.Config;
+using ShiroBot.AiChatPlugin.Conversation;
 using ShiroBot.AiChatPlugin.OpenAi;
 using ShiroBot.SDK.Abstractions;
 using ShiroBot.AiChatPlugin.Tools.Skills;
 using ShiroBot.AiChatPlugin.Tools.Web;
 using ShiroBot.AiChatPlugin.Resources;
+using ShiroBot.AiChatPlugin.Usage;
 
 namespace ShiroBot.AiChatPlugin.Tools;
 
@@ -38,7 +40,10 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
     public static ChatToolRegistry Create(PluginConfig config, Func<string, CancellationToken, Task<string>>? summarizePage = null,
         IReadOnlyList<SkillDefinition>? skills = null, Func<SkillEnv>? skillEnv = null, TavilyKeyPool? tavilyKeys = null)
     {
-        var registry = new ChatToolRegistry(config.ToolUse.MaxParallelCalls, config.Default.RetryOnTimeoutMaxAttempts, config.Default.RetryOnTimeoutDelayMs);
+        var registry = new ChatToolRegistry(config.ToolUse.MaxParallelCalls, config.Default.RetryOnTimeoutMaxAttempts, config.Default.RetryOnTimeoutDelayMs)
+        {
+            ContextOptions = new ToolContextOptions(ContextTokens: config.History.MaxTokens)
+        };
         if (!config.ToolUse.Enabled) return registry;
         if (config.Skills.Enabled) registry.ReplaceSkills(new SkillTool(skills ?? [], skillEnv?.Invoke()));
         var tavily = config.ToolUse.Tavily;
@@ -69,7 +74,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
     public async Task<string> ChatAsync(OpenAiClient client, ModelEntry model,
         List<OpenAiMessage> messages, int maxRounds, Func<string, Task>? onContent = null, CancellationToken ct = default, IReadOnlyList<IChatTool>? contextualTools = null, bool readOnlyOnly = false, int? maxOutputTokens = null,
         Func<string, IReadOnlySet<string>, string?>? verifyFinal = null, ModelEntry? executionModel = null,
-        List<OpenAiMessage>? executionTranscript = null, DownloadedFiles? files = null)
+        List<OpenAiMessage>? executionTranscript = null, DownloadedFiles? files = null, ActiveTurns.TurnHandle? activeTurn = null)
     {
         var tools = _tools.Where(pair => !readOnlyOnly || pair.Value is IReadOnlyChatTool)
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
@@ -83,13 +88,13 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
         if (executionModel is not null && tools.Count > 0)
         {
             using var executor = new ToolExecutionTool(this, client, executionModel, messages, tools, maxRounds,
-                readOnlyOnly, maxOutputTokens, verifyFinal, executionTranscript, files);
+                readOnlyOnly, maxOutputTokens, verifyFinal, executionTranscript, files, activeTurn);
             ToolExecutionTool.AddInstruction(messages, ToolExecutionTool.DelegationPrompt);
             try
             {
                 return await RunAsync(client, model, messages, new(StringComparer.Ordinal) { [ToolExecutionTool.Name] = executor },
                     maxRounds, onContent, ct, false, maxOutputTokens, verifyFinal,
-                    new ToolLoopCapture(model), executor).ConfigureAwait(false);
+                    new ToolLoopCapture(model), executor, activeTurn).ConfigureAwait(false);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && executor.MayHaveExecutedTools && ex is not ToolRoundResponseFailedException)
             {
@@ -97,7 +102,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                 throw new ToolRoundResponseFailedException(ex);
             }
         }
-        return await RunAsync(client, model, messages, tools, maxRounds, onContent, ct, readOnlyOnly, maxOutputTokens, verifyFinal)
+        return await RunAsync(client, model, messages, tools, maxRounds, onContent, ct, readOnlyOnly, maxOutputTokens, verifyFinal, activeTurn: activeTurn)
             .ConfigureAwait(false);
     }
 
@@ -105,7 +110,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
     internal async Task<string> RunAsync(OpenAiClient client, ModelEntry model, List<OpenAiMessage> messages,
         Dictionary<string, IChatTool> tools, int maxRounds, Func<string, Task>? onContent, CancellationToken ct,
         bool readOnlyOnly, int? maxOutputTokens, Func<string, IReadOnlySet<string>, string?>? verifyFinal,
-        ToolLoopCapture? capture = null, ToolExecutionTool? executor = null)
+        ToolLoopCapture? capture = null, ToolExecutionTool? executor = null, ActiveTurns.TurnHandle? activeTurn = null)
     {
         var unlimited = maxRounds == 0;
         if (!unlimited) maxRounds = Math.Clamp(maxRounds, 1, MaxRoundsLimit);
@@ -116,6 +121,26 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
         var calls = new Dictionary<string, int>(StringComparer.Ordinal);
         var definitions = tools.OrderBy(pair => pair.Key, StringComparer.Ordinal)
             .Select(pair => pair.Value.Definition).ToList();
+        // 本轮开始前已经占用的上下文：清理和压缩阈值按剩下的空间推算。
+        var prefixTokens = messages.Sum(TokenEstimate.Message) + TokenEstimate.Tools(definitions);
+        // 长任务进度：模型自己没说时，最多提醒一次让它用 send_message 报一句；已有贴表情提示正在处理。
+        var progressTool = options.Enabled ? tools.GetValueOrDefault(SendMessageTool.Name) as SendMessageTool : null;
+        var startedAt = Stopwatch.GetTimestamp();
+        var nudged = false;
+        void AppendSteering()
+        {
+            if (activeTurn is null) return;
+            var notes = activeTurn.DrainSteering();
+            if (notes.Count == 0) return;
+            // 只追加在末尾，不改动已有前缀，避免破坏前缀缓存。
+            messages.Add(new OpenAiMessage
+            {
+                Role = "system",
+                Content = "[程序记录：在你处理当前任务期间，同一会话里收到了新的补充提示（由新请求通过工具注入）。请在不重做已完成步骤的前提下，结合这些补充要求继续完成当前任务]\n" +
+                          string.Join("\n", notes.Select(note => $"- {note.From}：{note.Instruction}"))
+            });
+            BotLog.Info($"[AiChat] 进行中请求 [{activeTurn.Id}] 收到 {notes.Count} 条补充提示词，已追加到末尾。");
+        }
         var visiblePrefix = "";
         // 本轮实际执行过的工具，用于核对回复里“已经做了”的说法；纠正最多一次，避免来回拉扯。
         var called = new HashSet<string>(StringComparer.Ordinal);
@@ -221,6 +246,7 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
             capture?.Transcript.Add(ToolExecutionTool.Copy(assistant));
             foreach (var call in response.ToolCalls)
                 if (call.Function?.Name is { Length: > 0 } calledName) called.Add(calledName);
+            activeTurn?.ReportToolRound(round + 1, response.ToolCalls.Select(call => call.Function?.Name ?? ""));
             var results = await ExecuteCallsAsync(response.ToolCalls, tools, calls, model.Name, round + 1, ct, readOnlyOnly).ConfigureAwait(false);
             messages.AddRange(results);
             capture?.Transcript.AddRange(results.Select(message => ToolExecutionTool.Copy(message)));
@@ -238,6 +264,20 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                 }
             }
 
+            // 如果有新请求通过工具注入了补充提示词，只追加在末尾，不破坏缓存。
+            AppendSteering();
+
+            // 最多提醒一次：已经发过进度消息或已经提醒过就不再提醒（开头已有贴表情提示）。
+            if (progressTool is not null && !nudged && progressTool.Sent == 0 &&
+                options.ProgressNudgeSeconds > 0 && Stopwatch.GetElapsedTime(startedAt) >= TimeSpan.FromSeconds(options.ProgressNudgeSeconds))
+            {
+                nudged = true;
+                var elapsed = (int)Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
+                messages.Add(new OpenAiMessage { Role = "system", Content =
+                    $"[程序提示] 这个任务已经进行了约 {elapsed} 秒，用户还没收到文字进度。还没做完的话，先调用 send_message 用一句话告诉用户在做什么，然后继续任务；已经可以回答就直接回答。" });
+                BotLog.Info($"[AiChat] 工具任务已进行 {elapsed} 秒未报进度，提醒模型发送一次进度消息。");
+            }
+
             // 模型发过进度消息，说明它判断这是耗时任务：放宽本轮轮数上限。
             if (!unlimited && !extended && options.Enabled && called.Contains(SendMessageTool.Name) && options.LongTaskMaxRounds > maxRounds)
             {
@@ -246,27 +286,27 @@ internal sealed class ChatToolRegistry(int maxParallelCalls = 4, int requestAtte
                 maxRounds = options.LongTaskMaxRounds;
             }
             // Delegation results are small; keep every already-sent parent message unchanged.
-            if (executor is null) await ManageContextAsync(client, model, messages, loopStart, options, ct).ConfigureAwait(false);
+            if (executor is null) await ManageContextAsync(client, model, messages, loopStart, options, prefixTokens, maxOutputTokens, ct).ConfigureAwait(false);
         }
         throw new InvalidOperationException("工具调用未返回最终回答。");
     }
 
     /// <summary>每轮工具执行后：结果过多时批量清除较早的大结果；仍然太长时压缩本轮进度。</summary>
     private static async Task ManageContextAsync(OpenAiClient client, ModelEntry model, List<OpenAiMessage> messages,
-        int loopStart, ToolContextOptions options, CancellationToken ct)
+        int loopStart, ToolContextOptions options, long prefixTokens, int? maxOutputTokens, CancellationToken ct)
     {
         if (!options.Enabled) return;
-        var cleared = ToolContextManager.ClearOldResults(messages, loopStart, options);
+        var cleared = ToolContextManager.ClearOldResults(messages, loopStart, options, prefixTokens);
         if (cleared > 0)
-            BotLog.Info($"[AiChat] 本轮工具结果过多，已清除较早的结果 {cleared} 字，保留最近 {options.KeepRecentResults} 个。");
-        if (!ToolContextManager.NeedsCompaction(messages, loopStart, options)) return;
+            BotLog.Info($"[AiChat] 本轮工具结果过多，已清除较早的结果约 {cleared} token，保留最近 {options.KeepRecentResults} 个。");
+        if (!ToolContextManager.NeedsCompaction(messages, loopStart, options, prefixTokens)) return;
         using var _ = Usage.UsageScope.Purpose("tool_compaction");
         await ToolContextManager.CompactAsync(messages, loopStart, async (request, token) =>
         {
             // 独立请求，不带工具，也不推送给用户。
             var response = await client.ChatWithToolsAsync(model, new OpenAiChatRequest
             {
-                Model = model.Name, Messages = request, Stream = false, MaxCompletionTokens = 2_000
+                Model = model.Name, Messages = request, Stream = false, MaxCompletionTokens = maxOutputTokens
             }, token).ConfigureAwait(false);
             return response.Content ?? "";
         }, ct).ConfigureAwait(false);

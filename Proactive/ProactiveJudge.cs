@@ -12,12 +12,12 @@ internal static class ProactiveJudge
     internal const string ReplyTag = "[reply]";
 
     internal static OpenAiChatRequest Request(string model, string selfName, IEnumerable<string> aliases,
-        string recent, string fresh, string policy) => new()
+        string recent, string fresh, string policy, int? maxOutputTokens = null) => new()
     {
         Model = model,
-        // Gemini includes hidden reasoning in this limit; 128 can truncate even
-        // the final closing bracket of a four-token decision marker; reasoning models need more headroom.
-        MaxCompletionTokens = 512,
+        // Reasoning models count hidden thinking toward this limit, so a small fixed cap
+        // can truncate even the decision marker; follow the configured limit instead.
+        MaxCompletionTokens = maxOutputTokens,
         Messages =
         [
             new() { Role = "system", Content =

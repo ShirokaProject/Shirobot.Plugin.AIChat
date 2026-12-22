@@ -17,7 +17,7 @@ public sealed partial class AiChatPlugin
         var recent = await GetRecentGroupMessagesAsync(batch[0], Math.Clamp(_config.Proactive.JudgeContextMessages, 1, 20),
             selfName, recordedAfter: batch.Count, ct, after: ClearedAt(key)).ConfigureAwait(false);
         using var usageScope = UsageScope.Begin(UsageSource(key), "proactive_judge");
-        var request = ProactiveJudge.Request(model.Name, selfName, _config.Proactive.Keywords, recent, fresh, policy);
+        var request = ProactiveJudge.Request(model.Name, selfName, _config.Proactive.Keywords, recent, fresh, policy, _config.Default.OutputTokenLimit());
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         // An optional interjection is not worth retrying or holding up explicit requests.

@@ -203,7 +203,7 @@ internal static class ToolExecutionChecks
             : step == 1 ? Call("read-1", "read") : Text("最终交接 42")));
         using var client = Client(upstream);
         using var registry = new ChatToolRegistry { ContextOptions = new ToolContextOptions(
-            ClearAfterChars: int.MaxValue, CompactAfterChars: 10000) };
+            ClearAfterTokens: int.MaxValue, CompactAfterTokens: 2500) };
         var read = new ReadProbe("read") { Result = "PRIVATE_BEFORE_COMPACTION" + new string('x', 12000) };
         registry.Register(read);
         var trace = new List<OpenAiMessage>();

@@ -91,7 +91,7 @@ public sealed partial class AiChatPlugin
                 {
                     response = await _openAi.ChatAsync(_config.Default, model, new OpenAiChatRequest
                     {
-                        Model = model.Name, Stream = false, MaxCompletionTokens = 4096,
+                        Model = model.Name, Stream = false, MaxCompletionTokens = _config.Default.OutputTokenLimit(),
                         Messages =
                         [
                             new OpenAiMessage { Role = "system", Content =

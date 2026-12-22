@@ -45,8 +45,10 @@ internal static class ProactiveJudgeChecks
         var recent = string.Join('\n', Enumerable.Range(0, 100).Select(i => $"old-{i:D2}: " + new string('旧', 1000)));
         var request = ProactiveJudge.Request("fixture", new string('名', 10000), Enumerable.Repeat(new string('称', 1000), 100),
             recent, fresh, new string('规', 10000));
-        Check(request.Messages.Count == 2 && request.Tools is null && !request.Stream && request.MaxCompletionTokens == 512,
-            "Judgment must use two text messages, no tools, and a small output budget.");
+        Check(request.Messages.Count == 2 && request.Tools is null && !request.Stream && request.MaxCompletionTokens is null,
+            "Judgment must use two text messages, no tools, and follow the configured output limit.");
+        Check(ProactiveJudge.Request("fixture", "bot", [], "", "hi", "", 4096).MaxCompletionTokens == 4096,
+            "Judgment must pass through the configured output limit.");
         Check(request.Messages.All(m => m.Content is string) && request.Messages.Sum(m => ((string)m.Content).Length) < 8000,
             "Long policies, names, context and batches must fit the bounded judge input.");
         var system = (string)request.Messages[0].Content;

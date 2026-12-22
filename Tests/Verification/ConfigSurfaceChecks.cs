@@ -339,7 +339,7 @@ internal static class ConfigSurfaceChecks
             MaxTextChars: 12000, SummaryInputChars: 40000, ExtractImages: true },
             "Removed HTTP knobs must be ignored while preserving the HTTP enable switch.");
         using var registry = ChatToolRegistry.Create(config);
-        Check(registry.ContextOptions == new ToolContextOptions(true, 60000, 3, 20000, 150000, 60),
+        Check(registry.ContextOptions == new ToolContextOptions(ContextTokens: config.History.MaxTokens),
             "Old tool_use.context values must not disable clearing, compaction or the long-task policy.");
     }
 

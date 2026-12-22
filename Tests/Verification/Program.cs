@@ -439,7 +439,7 @@ Console.WriteLine("PASS: shared tool round limit, repeated calls, unknown tools,
     {
         static OpenAiMessage ToolResult(string id, int chars) => new() { Role = "tool", ToolCallId = id, Content = $"快照{id} " + new string('页', chars) };
         static OpenAiMessage Call(string id) => new() { Role = "assistant", Content = "", ToolCalls = [new OpenAiToolCall { Id = id, Function = new OpenAiToolCallFunction { Name = "browser_snapshot", Arguments = "{}" } }] };
-        var contextOptions = new ToolContextOptions(ClearAfterChars: 60_000, KeepRecentResults: 3, ClearAtLeastChars: 20_000, CompactAfterChars: 0);
+        var contextOptions = new ToolContextOptions(KeepRecentResults: 3, ClearAfterTokens: 60_000, ClearAtLeastTokens: 20_000, CompactAfterTokens: 0);
         var loop = new List<OpenAiMessage> { new() { Role = "system", Content = "人设" }, new() { Role = "user", Content = "去网站上操作" } };
         for (var i = 0; i < 5; i++) { loop.Add(Call($"c{i}")); loop.Add(ToolResult($"c{i}", 10_000)); }
         var untouched = loop.Select(m => (string)m.Content).ToList();
@@ -523,7 +523,7 @@ Console.WriteLine("PASS: shared tool round limit, repeated calls, unknown tools,
             return $$$"""{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"k{{{toolCount}}}","type":"function","function":{"name":"browser","arguments":"{}"}}]}}]}""";
         });
         using (var compactClient = Client(compactHandler))
-        using (var compactRegistry = new ChatToolRegistry { ContextOptions = new ToolContextOptions(ClearAfterChars: 1_000_000, CompactAfterChars: 40_000) })
+        using (var compactRegistry = new ChatToolRegistry { ContextOptions = new ToolContextOptions(ClearAfterTokens: 1_000_000, CompactAfterTokens: 40_000) })
         {
             compactRegistry.Register(new BigTool("browser", 15_000, () => 0));
             var compacted = new List<OpenAiMessage> { new() { Role = "system", Content = "人设" }, new() { Role = "user", Content = "去网站上操作" } };

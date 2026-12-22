@@ -39,17 +39,41 @@ public sealed partial class AiChatPlugin
 
     private Task<UiNode> RenderUsagePageAsync(DashboardContext page, CancellationToken ct)
     {
+        var today = DateOnly.FromDateTime(DateTime.Now);
         var range = page.Filter("range") ?? "1";
         var days = int.TryParse(range, out var parsed) && parsed is >= 1 and <= 31 ? parsed : 1;
-        var from = DateOnly.FromDateTime(DateTime.Now).AddDays(1 - days);
-        var total = _usage.Total(from);
+        var from = today.AddDays(1 - days);
+        DateOnly? to = null;
+        string? rangeWarning = null;
+
+        var fromInput = page.Filter("from")?.Trim();
+        var toInput = page.Filter("to")?.Trim();
+        if (!string.IsNullOrEmpty(fromInput))
+        {
+            if (DateOnly.TryParseExact(fromInput, "yyyy-MM-dd", out var customFrom)) from = customFrom;
+            else rangeWarning = $"开始日期格式无效：{fromInput}（请使用 YYYY-MM-DD）";
+        }
+        if (!string.IsNullOrEmpty(toInput))
+        {
+            if (DateOnly.TryParseExact(toInput, "yyyy-MM-dd", out var customTo)) to = customTo;
+            else rangeWarning = (rangeWarning is null ? "" : rangeWarning + "；") + $"结束日期格式无效：{toInput}（请使用 YYYY-MM-DD）";
+        }
+        if (to is { } end && from > end) (from, to) = (end, from);
+
+        var total = _usage.Total(from, to);
 
         var source = page.Filter("source");
-        var recent = _usage.Recent(RecentRequestRows, string.IsNullOrEmpty(source) ? null : source, from);
-        var sources = _usage.GroupBy(from, key => key.Source);
+        var recent = _usage.Recent(RecentRequestRows, string.IsNullOrEmpty(source) ? null : source, from, to);
+        var sources = _usage.GroupBy(from, key => key.Source, to);
+        var rangeLabel = $"{from:yyyy-MM-dd} ～ {(to ?? today):yyyy-MM-dd}";
 
         return Task.FromResult(Ui.Column(
-            Ui.Filters(Ui.Select("range", "时间", [("1", "今天"), ("7", "最近 7 天"), ("30", "最近 30 天")])),
+            Ui.Filters(
+                Ui.Select("range", "时间", [("1", "今天"), ("7", "最近 7 天"), ("30", "最近 30 天")]),
+                Ui.Input("from", "开始日期（YYYY-MM-DD）"),
+                Ui.Input("to", "结束日期（YYYY-MM-DD）")),
+            rangeWarning is null ? null : Ui.Notice(rangeWarning, "warning"),
+            Ui.Text($"当前统计范围：{rangeLabel}"),
             Ui.Row(
                 Ui.Metric("请求数", total.Requests.ToString("N0")),
                 Ui.Metric("上游输入 Token", total.UsageRequests == 0 ? "—" : total.PromptTokens.ToString("N0")),
@@ -66,9 +90,9 @@ public sealed partial class AiChatPlugin
             Ui.Empty("还没有完成的模型请求。", total.Requests == 0),
             Ui.Tabs("view",
                 Ui.Tab("sources", "按会话", TotalsTable(sources, "会话")),
-                Ui.Tab("purposes", "按用途", TotalsTable(_usage.GroupBy(from, key => PurposeLabel(key.Purpose)), "用途")),
-                Ui.Tab("models", "按模型", TotalsTable(_usage.GroupBy(from, key => key.Model), "模型")),
-                Ui.Tab("days", "按天", TotalsTable(_usage.GroupBy(from, key => key.Day).OrderByDescending(item => item.Name).ToArray(), "日期")),
+                Ui.Tab("purposes", "按用途", TotalsTable(_usage.GroupBy(from, key => PurposeLabel(key.Purpose), to), "用途")),
+                Ui.Tab("models", "按模型", TotalsTable(_usage.GroupBy(from, key => key.Model, to), "模型")),
+                Ui.Tab("days", "按天", TotalsTable(_usage.GroupBy(from, key => key.Day, to).OrderByDescending(item => item.Name).ToArray(), "日期")),
                 Ui.Tab("recent", "最近请求",
                     Ui.Text("“前缀变化”和同一会话的上一次请求比较：正常的下一轮是“仅追加”；“system 变化”“工具定义变化”或“第 N 条起变化”说明前缀被改写，可结合本地复用量排查前缀被改写的位置。"),
                     Ui.Filters(Ui.Select("source", "会话", sources.Select(item => (item.Name, item.Name)))),

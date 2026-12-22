@@ -176,14 +176,15 @@ internal sealed class UsageStats
         }
     }
 
-    /// <summary>从 <paramref name="from"/>（本地日期，含当天）起按 <paramref name="group"/> 分组的合计，按输入 token 从多到少排序。</summary>
-    public IReadOnlyList<(string Name, UsageTotals Totals)> GroupBy(DateOnly from, Func<(string Day, string Model, string Source, string Purpose), string> group)
+    /// <summary>从 <paramref name="from"/>（本地日期，含当天）到 <paramref name="to"/>（含当天，留空不限）按 <paramref name="group"/> 分组的合计，按输入 token 从多到少排序。</summary>
+    public IReadOnlyList<(string Name, UsageTotals Totals)> GroupBy(DateOnly from, Func<(string Day, string Model, string Source, string Purpose), string> group, DateOnly? to = null)
     {
         var start = from.ToString("yyyy-MM-dd");
+        var end = to?.ToString("yyyy-MM-dd");
         lock (_gate)
         {
             return _buckets
-                .Where(pair => string.CompareOrdinal(pair.Key.Day, start) >= 0)
+                .Where(pair => string.CompareOrdinal(pair.Key.Day, start) >= 0 && (end is null || string.CompareOrdinal(pair.Key.Day, end) <= 0))
                 .GroupBy(pair => group(pair.Key))
                 .Select(items =>
                 {
@@ -196,18 +197,22 @@ internal sealed class UsageStats
         }
     }
 
-    public UsageTotals Total(DateOnly from)
+    public UsageTotals Total(DateOnly from, DateOnly? to = null)
     {
         var totals = new UsageTotals();
-        foreach (var (_, item) in GroupBy(from, _ => "")) totals.Add(item);
+        foreach (var (_, item) in GroupBy(from, _ => "", to)) totals.Add(item);
         return totals;
     }
 
-    public IReadOnlyList<UsageRecord> Recent(int count, string? source = null, DateOnly? from = null)
+    public IReadOnlyList<UsageRecord> Recent(int count, string? source = null, DateOnly? from = null, DateOnly? to = null)
     {
         lock (_gate)
-            return _recent.Where(record => (source is null || record.Source == source) &&
-                (from is null || DateOnly.FromDateTime(record.At.LocalDateTime) >= from)).Take(count).ToArray();
+            return _recent.Where(record =>
+            {
+                if (source is not null && record.Source != source) return false;
+                var day = DateOnly.FromDateTime(record.At.LocalDateTime);
+                return (from is null || day >= from) && (to is null || day <= to);
+            }).Take(count).ToArray();
     }
 
     public void Reset()

@@ -358,7 +358,7 @@ public sealed class PluginToolSection
     [ConfigField("不提供给模型的插件工具名称，例如 send_meme。", Label = "禁用的工具")]
     public List<string> Disabled { get; set; } = [];
 
-    [ConfigField("显式接入的接口，按提供方插件 ID 和完整服务名绑定。也可在插件工具页面维护。", Label = "已接入接口")]
+    /// <summary>显式接入的接口，按提供方插件 ID 和完整服务名绑定；在「插件工具」页面维护，不在通用配置表单里重复展示。</summary>
     public List<PluginToolEntry> Entries { get; set; } = [];
 }
 

@@ -82,7 +82,7 @@ public sealed partial class AiChatPlugin
             {
                 try
                 {
-                    using var usageScope = UsageScope.Begin(UsageSource(job.InstanceId, job.ChannelType, job.ChannelId), "timer");
+                    using var usageScope = UsageScope.Begin(UsageSource(job.InstanceId ?? "", job.ChannelType, job.ChannelId), "timer");
                     var useTools = _config.ToolUse.Enabled && _config.ToolUse.TimerTool.UseToolsOnDelivery && _tools.HasReadOnlyTools;
                     var systemPrompt = ApplyOwnerPrompt(_config.Default.DefaultPrompt.TrimEnd() +
                         (jobs.All(j => j.Cron is null) ? "\n你正在发送用户预约的定时提醒。" : "\n你正在发送用户预约的定时提醒，其中有重复提醒，内容要贴合当天的情况，不要提到这是重复任务。") +

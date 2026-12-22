@@ -43,7 +43,7 @@ public sealed partial class AiChatPlugin
                 "env_save" => EnvJson(_skillStore.SaveEnv(Arg("name"), ParseEnvInputs(arguments?["vars"]))),
                 _ => throw new ArgumentException("未知操作。")
             };
-            return Task.FromResult(result);
+            return Task.FromResult<JsonNode?>(result);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {

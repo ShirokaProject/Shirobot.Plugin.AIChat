@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ShiroBot.AiChatPlugin.Config;
+using ShiroBot.AiChatPlugin.Conversation;
 using ShiroBot.AiChatPlugin.OpenAi;
 using ShiroBot.AiChatPlugin.Resources;
 using ShiroBot.AiChatPlugin.Usage;
@@ -38,19 +39,20 @@ internal sealed class ToolExecutionTool : IChatTool, IToolAttachments
     private readonly int? _maxOutputTokens;
     private readonly Func<string, IReadOnlySet<string>, string?>? _verifyFinal;
     private readonly DownloadedFiles? _files;
+    private readonly ActiveTurns.TurnHandle? _activeTurn;
     private readonly ToolLoopCapture _capture;
     private readonly Dictionary<string, string> _completed = new(StringComparer.Ordinal);
 
     internal ToolExecutionTool(ChatToolRegistry registry, OpenAiClient client, ModelEntry model,
         List<OpenAiMessage> messages, Dictionary<string, IChatTool> tools, int maxRounds, bool readOnly,
         int? maxOutputTokens, Func<string, IReadOnlySet<string>, string?>? verifyFinal,
-        List<OpenAiMessage>? transcript, DownloadedFiles? files)
+        List<OpenAiMessage>? transcript, DownloadedFiles? files, ActiveTurns.TurnHandle? activeTurn = null)
     {
         _registry = registry; _client = client; _model = model; _tools = tools;
         _messages = messages.Select(message => Copy(message, model)).ToList();
         AddInstruction(_messages, ExecutionPrompt);
         _maxRounds = maxRounds; _readOnly = readOnly; _maxOutputTokens = maxOutputTokens;
-        _verifyFinal = verifyFinal; _files = files; _capture = new(model, transcript);
+        _verifyFinal = verifyFinal; _files = files; _activeTurn = activeTurn; _capture = new(model, transcript);
     }
 
     public OpenAiTool Definition { get; } = new() { Function = new() {
@@ -85,7 +87,7 @@ internal sealed class ToolExecutionTool : IChatTool, IToolAttachments
         {
             using var scope = UsageScope.Purpose("tool_execution");
             summary = await _registry.RunAsync(_client, _model, _messages, _tools, _maxRounds, null, ct,
-                _readOnly, _maxOutputTokens, _verifyFinal, _capture).ConfigureAwait(false);
+                _readOnly, _maxOutputTokens, _verifyFinal, _capture, activeTurn: _activeTurn).ConfigureAwait(false);
             _messages.Add(new() { Role = "assistant", Content = summary });
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

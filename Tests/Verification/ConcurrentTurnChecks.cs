@@ -187,15 +187,19 @@ internal static class ConcurrentTurnChecks
             Check(!System(bobRequest).Contains("进行中"), "The in-progress list must stay out of the system prompt.");
             Check(Tools(aliceFirst).Contains("send_message"), "The progress tool must be offered.");
 
-            // 2. 同一个人的下一条排队，长任务完成前不发请求。
+            // 2. 同一个人的下一条也不再排队，长任务完成前直接处理并能看到进度。
             var aliceSecond = Send("m3", "alice", "第二条消息");
-            await Task.Delay(300);
-            Check(RequestsWith("第二条").Count == 0 && !aliceSecond.IsCompleted, "The same user's next message must wait for the previous one.");
+            await aliceSecond.WaitAsync(TimeSpan.FromSeconds(10));
+            var secondReq = RequestsWith("第二条").Single();
+            Check(Text(secondReq).Contains("还有进行中的请求") && Text(secondReq).Contains("帮我调研X框架"),
+                "The same user's next message must run immediately and see the running task's progress.");
+            Check(!System(secondReq).Contains("进行中"), "The in-progress list must stay out of the system prompt.");
+            Check(Tools(aliceFirst).Contains("steer_active_request") && Tools(secondReq) == Tools(aliceFirst),
+                "The steering tool must be offered consistently without changing tool definitions.");
 
-            // 3. 放行长任务，之后第二条才处理。
+            // 3. 放行长任务并等待完成。
             releaseLongTask.SetResult();
             await longTask.WaitAsync(TimeSpan.FromSeconds(10));
-            await aliceSecond.WaitAsync(TimeSpan.FromSeconds(10));
 
             // 进度消息先于最终结果发出。
             List<string> sentSnapshot;
@@ -213,7 +217,7 @@ internal static class ConcurrentTurnChecks
             Check(secondMessages.Take(firstMessages.Count).SequenceEqual(firstMessages),
                 "The long task's tool round must extend its first request without rewriting the prefix.");
 
-            // 历史按完成顺序追加：bob 先完成，alice 的长任务其后，alice 第二条最后。
+            // 历史按完成顺序追加：bob 和 alice 第二条先完成，alice 的长任务最后完成。
             var store = (ConversationStore)typeof(AiChatPlugin).GetField("_conversations", Flags)!.GetValue(plugin)!;
             var sharedKey = (ConversationKey)resolveKey.Invoke(plugin, [group, "g1", "alice"])!;
             var state = await store.AcquireAsync(sharedKey);
@@ -221,41 +225,23 @@ internal static class ConcurrentTurnChecks
             try { turns = state.Turns.Select(turn => string.Concat(turn.Parts.OfType<TextPart>().Select(part => part.Text))).ToList(); }
             finally { store.Release(sharedKey); }
             int IndexOf(string marker) => turns.FindIndex(text => text.Contains(marker));
-            Check(turns.Count == 6 && IndexOf("一加一") < IndexOf("帮我调研X框架") && IndexOf("帮我调研X框架") < IndexOf("第二条消息"),
+            Check(turns.Count == 6 && IndexOf("一加一") < IndexOf("第二条消息") && IndexOf("第二条消息") < IndexOf("帮我调研X框架"),
                 $"History must be appended in completion order. Got: {string.Join(" | ", turns.Select(t => t.Length > 30 ? t[..30] : t))}");
             Check(turns[IndexOf("帮我调研X框架") + 1].Contains("send_message"), "The long task's history must record the progress message.");
 
-            // 第二条请求的历史以 bob、alice 长任务的顺序出现，和磁盘上的历史一致（下一次请求的前缀与之相同）。
-            var secondRaw = Text(RequestsWith("第二条").Single());
-            Check(secondRaw.IndexOf("一加一", StringComparison.Ordinal) < secondRaw.IndexOf("帮我调研X框架", StringComparison.Ordinal),
-                "Later requests must see history in the stored completion order.");
-
             var active = (ActiveTurns)typeof(AiChatPlugin).GetField("_activeTurns", Flags)!.GetValue(plugin)!;
-            var userLocks = typeof(AiChatPlugin).GetField("_userTurnLocks", Flags)!.GetValue(plugin)!;
-            Check(active.Snapshot(sharedKey).Count == 0 && (int)userLocks.GetType().GetProperty("Count")!.GetValue(userLocks)! == 0,
-                "Finished requests must leave no in-progress entries or user locks behind.");
-            // 同一用户排队有上限：上一条卡住时，先提示“还在处理”，超过上限就不再等，直接处理。
-            var noticeAfter = AiChatPlugin.UserQueueNoticeAfter;
-            var maxWait = AiChatPlugin.UserQueueMaxWait;
-            AiChatPlugin.UserQueueNoticeAfter = TimeSpan.FromMilliseconds(200);
-            AiChatPlugin.UserQueueMaxWait = TimeSpan.FromMilliseconds(800);
-            try
-            {
-                var stuck = Send("m4", "alice", "再调研Y框架");
-                await secondBlocked.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                var third = Send("m5", "alice", "第三条消息");
-                await third.WaitAsync(TimeSpan.FromSeconds(10));
-                lock (sent) sentSnapshot = [.. sent];
-                Check(!stuck.IsCompleted && sentSnapshot.Contains("上一条还在处理哦，再等等吧") && sentSnapshot.Any(t => t.Contains("第三条的回答")),
-                    $"A stuck previous request must not hold the same user's next message forever. Sent: {string.Join(" | ", sentSnapshot.TakeLast(4))}");
-                releaseSecond.SetResult();
-                await stuck.WaitAsync(TimeSpan.FromSeconds(10));
-            }
-            finally
-            {
-                AiChatPlugin.UserQueueNoticeAfter = noticeAfter;
-                AiChatPlugin.UserQueueMaxWait = maxWait;
-            }
+            Check(active.Snapshot(sharedKey).Count == 0,
+                "Finished requests must leave no in-progress entries behind.");
+            // 卡住的请求不会阻塞同一用户的下一条消息。
+            var stuck = Send("m4", "alice", "再调研Y框架");
+            await secondBlocked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var third = Send("m5", "alice", "第三条消息");
+            await third.WaitAsync(TimeSpan.FromSeconds(10));
+            lock (sent) sentSnapshot = [.. sent];
+            Check(!stuck.IsCompleted && sentSnapshot.Any(t => t.Contains("第三条的回答")),
+                $"A stuck previous request must not hold the same user's next message. Sent: {string.Join(" | ", sentSnapshot.TakeLast(4))}");
+            releaseSecond.SetResult();
+            await stuck.WaitAsync(TimeSpan.FromSeconds(10));
 
             // 发送挂住：合并转发超时后改发普通文本，整条回复不会被适配器拖住。
             var sendTimeout = AiChatPlugin.SendTimeout;

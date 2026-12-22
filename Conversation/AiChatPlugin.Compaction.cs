@@ -347,13 +347,13 @@ public sealed partial class AiChatPlugin
             new() { Role = "user", Content = input.ToString() }
         };
 
-        var outputLimit = Math.Max(2048, summaryLimit * 3 / 2 + (notes is null ? 256 : 1024));
         var response = (await ExecuteTextWithFallbackAsync(model, requestModel => _openAi.ChatAsync(
             _config.Default, requestModel, new OpenAiChatRequest
             {
                 Model = requestModel.Name,
                 Messages = summaryMessages,
-                MaxCompletionTokens = _config.Default.OutputTokenLimit() is { } limit ? Math.Min(limit, outputLimit) : outputLimit
+                // 推理模型的思考 token 也计入输出上限；摘要长度已由提示词约束，这里遵循全局配置。
+                MaxCompletionTokens = _config.Default.OutputTokenLimit()
             }, ct), ct, retryTransientHttpErrors: true).ConfigureAwait(false)).Trim();
         var (summary, memoryJson) = notes is null ? (response, null) : SplitCompactResponse(response);
         if (summary.Length == 0) throw new InvalidOperationException("摘要为空");

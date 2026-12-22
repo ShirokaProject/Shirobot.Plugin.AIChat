@@ -1,17 +1,41 @@
 using System.Text;
 using ShiroBot.AiChatPlugin.OpenAi;
+using ShiroBot.AiChatPlugin.Usage;
 using ShiroBot.SDK.Abstractions;
 
 namespace ShiroBot.AiChatPlugin.Tools;
 
-/// <summary>一轮工具循环内的内置上下文管理策略。</summary>
+/// <summary>
+/// 一轮工具循环内的内置上下文管理策略。阈值按 token 估算，默认跟随 [history] max_tokens（上下文预算）：
+/// 预算减去本轮开始前已有的 system/历史/用户消息，剩下的空间里工具结果超过 40% 时清除较早的结果（每次至少省 10%），
+/// 本轮记录超过 75% 时压缩。历史本身很大时至少按预算的 1/4 计算，避免每轮都清。
+/// 显式填写的 *Tokens 覆盖推算值（测试用）；CompactAfterTokens = 0 关闭压缩。
+/// 进度提醒：工具任务进行这么多秒还没给用户发过消息时，提醒模型一次调用 send_message；≤ 0 关闭。
+/// </summary>
 internal sealed record ToolContextOptions(
     bool Enabled = true,
-    int ClearAfterChars = 60_000,
-    int KeepRecentResults = 3,
-    int ClearAtLeastChars = 20_000,
-    int CompactAfterChars = 150_000,
-    int LongTaskMaxRounds = 60);
+    int ContextTokens = ToolContextOptions.DefaultContextTokens,
+    int KeepRecentResults = 5,
+    int LongTaskMaxRounds = 60,
+    int? ClearAfterTokens = null,
+    int? ClearAtLeastTokens = null,
+    int? CompactAfterTokens = null,
+    int ProgressNudgeSeconds = 20)
+{
+    internal const int DefaultContextTokens = 180_000;
+
+    internal ToolContextBudget Budget(long prefixTokens)
+    {
+        long total = Math.Max(ContextTokens, 1_000);
+        var room = Math.Max(total - prefixTokens, total / 4);
+        return new ToolContextBudget(
+            ClearAfterTokens ?? (int)(room * 2 / 5),
+            ClearAtLeastTokens ?? (int)(room / 10),
+            CompactAfterTokens ?? (int)(room * 3 / 4));
+    }
+}
+
+internal readonly record struct ToolContextBudget(int ClearAfterTokens, int ClearAtLeastTokens, int CompactAfterTokens);
 
 /// <summary>
 /// 一轮工具循环内的上下文管理，做法和常见编程代理一致：
@@ -27,24 +51,24 @@ internal static class ToolContextManager
     private const int MinClearableChars = 1_000;
     private const int PreviewChars = 150;
 
-    /// <summary>本轮（loopStart 之后）还没清除的工具结果总字数。</summary>
-    internal static int ActiveResultChars(List<OpenAiMessage> messages, int loopStart) =>
-        ToolResults(messages, loopStart).Sum(index => ((string)messages[index].Content).Length);
+    /// <summary>本轮（loopStart 之后）还没清除的工具结果估算 token。</summary>
+    internal static long ActiveResultTokens(List<OpenAiMessage> messages, int loopStart) =>
+        ToolResults(messages, loopStart).Sum(index => (long)TokenEstimate.Text((string)messages[index].Content));
 
-    /// <summary>本轮工具记录（助手的工具调用、工具结果、程序附加消息）的总字数。</summary>
-    internal static int LoopChars(List<OpenAiMessage> messages, int loopStart) =>
-        messages.Skip(loopStart).Sum(message =>
-            ((message.Content as string)?.Length ?? 0) +
-            (message.ToolCalls?.Sum(call => call.Function?.Arguments.Length ?? 0) ?? 0));
+    /// <summary>本轮工具记录（助手的工具调用、工具结果、程序附加消息）的估算 token。</summary>
+    internal static long LoopTokens(List<OpenAiMessage> messages, int loopStart) =>
+        messages.Skip(loopStart).Sum(TokenEstimate.Message);
 
     /// <summary>
-    /// 达到阈值时批量清除较早的大工具结果，返回清掉的字数；没达到阈值或可清的量不够时返回 0。
+    /// 达到阈值时批量清除较早的大工具结果，返回省下的估算 token；没达到阈值或可清的量不够时返回 0。
+    /// prefixTokens 是本轮开始前已有消息和工具定义的估算 token，用来推算剩余空间。
     /// </summary>
-    internal static int ClearOldResults(List<OpenAiMessage> messages, int loopStart, ToolContextOptions options)
+    internal static int ClearOldResults(List<OpenAiMessage> messages, int loopStart, ToolContextOptions options, long prefixTokens = 0)
     {
         if (!options.Enabled) return 0;
+        var budget = options.Budget(prefixTokens);
         var results = ToolResults(messages, loopStart).ToList();
-        if (results.Sum(index => ((string)messages[index].Content).Length) < options.ClearAfterChars) return 0;
+        if (results.Sum(index => (long)TokenEstimate.Text((string)messages[index].Content)) < budget.ClearAfterTokens) return 0;
 
         var candidates = results.Take(Math.Max(0, results.Count - options.KeepRecentResults))
             .Where(index => ((string)messages[index].Content).Length >= MinClearableChars)
@@ -57,16 +81,16 @@ internal static class ToolContextManager
             var preview = content[..Math.Min(PreviewChars, content.Length)].ReplaceLineEndings(" ");
             return (Index: index, Text: $"{ClearedPrefix}以节省上下文：{name}，原 {content.Length} 字。开头：{preview}…。需要这部分内容时重新调用工具获取最新结果。]");
         }).ToList();
-        var saved = replacements.Sum(item => ((string)messages[item.Index].Content).Length - item.Text.Length);
-        if (saved < options.ClearAtLeastChars) return 0;
+        var saved = replacements.Sum(item => TokenEstimate.Text((string)messages[item.Index].Content) - TokenEstimate.Text(item.Text));
+        if (saved < budget.ClearAtLeastTokens) return 0;
 
         foreach (var (index, text) in replacements) messages[index].Content = text;
         return saved;
     }
 
     /// <summary>清理后本轮记录仍超过压缩阈值时需要压缩。</summary>
-    internal static bool NeedsCompaction(List<OpenAiMessage> messages, int loopStart, ToolContextOptions options) =>
-        options.Enabled && options.CompactAfterChars > 0 && LoopChars(messages, loopStart) > options.CompactAfterChars;
+    internal static bool NeedsCompaction(List<OpenAiMessage> messages, int loopStart, ToolContextOptions options, long prefixTokens = 0) =>
+        options.Enabled && options.Budget(prefixTokens).CompactAfterTokens is > 0 and var limit && LoopTokens(messages, loopStart) > limit;
 
     /// <summary>
     /// 让模型把本轮已完成的工具步骤总结成一段，替换 loopStart 之后的全部工具记录。
@@ -75,7 +99,7 @@ internal static class ToolContextManager
     internal static async Task<bool> CompactAsync(List<OpenAiMessage> messages, int loopStart,
         Func<List<OpenAiMessage>, CancellationToken, Task<string>> summarize, CancellationToken ct)
     {
-        var before = LoopChars(messages, loopStart);
+        var before = LoopTokens(messages, loopStart);
         var request = new List<OpenAiMessage>
         {
             new() { Role = "system", Content =
@@ -94,7 +118,7 @@ internal static class ToolContextManager
                 Role = "user",
                 Content = $"{CompactedPrefix}，较早的工具步骤已由程序整理成下面的摘要，不是用户发言；请基于它继续完成用户的请求，不要重复已完成的步骤]\n{summary}"
             });
-            BotLog.Info($"[AiChat] 工具记录过长，已压缩：{before} 字 → {summary.Length} 字。");
+            BotLog.Info($"[AiChat] 工具记录过长，已压缩：约 {before} token → {TokenEstimate.Text(summary)} token。");
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

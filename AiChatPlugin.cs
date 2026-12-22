@@ -19,7 +19,7 @@ using ShiroBot.SDK.Config;
 using ShiroBot.SDK.Models;
 using ShiroBot.SDK.Plugin;
 
-[assembly: ShiroBotPackage("shirobot.plugin.aichat", ShiroBotPackageKind.Plugin, "1.4.17")]
+[assembly: ShiroBotPackage("shirobot.plugin.aichat", ShiroBotPackageKind.Plugin, "1.4.18")]
 [assembly: RequiresShiroBotPackage("shirobot.model.qq", MinimumVersion = "0.9.8")]
 
 namespace ShiroBot.AiChatPlugin;
@@ -30,7 +30,7 @@ namespace ShiroBot.AiChatPlugin;
     Author = "ShirokaProject",
     Category = PluginCategory.Chat,
     Description = "支持上下文/图片/文件/历史/模型切换的 OpenAI 兼容聊天插件。",
-    Version = "1.4.17",
+    Version = "1.4.18",
     GithubRepo = "ShirokaProject/Shirobot.Plugin.AIChat",
     IsPluginSingleFile = true,
     SharedAssemblies = "ShiroBot.Model.QQ;Tomlyn")]
@@ -78,12 +78,8 @@ public sealed partial class AiChatPlugin : PluginBase, IConfigurableComponent<Pl
     /// <summary>当前 MCP 配置的快照，配置没变时热重载不重启 MCP 进程。</summary>
     private string? _mcpConfigKey;
     private readonly PendingAiRequests _pendingRequests = new();
-    /// <summary>同一用户在同一会话里的请求按顺序处理；不同用户之间互不等待。</summary>
-    private readonly KeyedLocks<(ConversationKey Key, string UserId)> _userTurnLocks = new();
-    /// <summary>各会话里仍在处理的请求，附在其他请求末尾告诉模型，不写进历史。</summary>
+    /// <summary>各会话里仍在处理的请求及进度，附在其他请求末尾告诉模型，不写进历史；也支持模型向运行中的请求追加补充提示。</summary>
     private readonly ActiveTurns _activeTurns = new();
-    /// <summary>每个排队位当前由哪个请求持有，用来判断它是在处理还是已经在发送回复。</summary>
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ConversationKey Key, string UserId), PendingAiRequest> _userTurnHolders = new();
     private TimerScheduler _timerScheduler = null!;
     private MemoryNotebookStore _memory = null!;
     private UsageStats _usage = null!;
