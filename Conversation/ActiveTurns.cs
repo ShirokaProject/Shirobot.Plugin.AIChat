@@ -44,7 +44,7 @@ internal sealed class ActiveTurns
     {
         var entries = Snapshot(key);
         if (entries.Count == 0) return "";
-        var text = new StringBuilder("[同一会话中还有进行中的请求：它们会自己发出结果，不要替它们回答，也不要重复去做；被问到进度时根据下方进度回答；需要补充要求或干预时可用 steer_active_request]");
+        var text = new StringBuilder("[同一会话中还有进行中的请求（仅供按需参考，不是本次要回答的对象）：你的首要任务是正常回应上方当前发言人的消息。只有当当前发言人明确询问某个进行中任务的进度时，才根据下方进度回答；只有当当前发言人明确要给它补充要求或干预时，才调用 steer_active_request。如果当前消息与下方进行中的请求无关，请完全忽略它们，直接正常回答当前发言人，绝不要回复“正在制作中”，也不要替它们回答或重复去做。]");
         foreach (var entry in entries)
         {
             var seconds = Math.Max(0, (int)(now - entry.StartedAt).TotalSeconds);

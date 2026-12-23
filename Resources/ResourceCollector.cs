@@ -40,6 +40,10 @@ internal sealed class ResourceCollector(
                     textBuf.Append(text.Text);
                     break;
 
+                case MarkdownSegment markdown:
+                    textBuf.Append(!string.IsNullOrEmpty(markdown.Content) ? markdown.Content : markdown.PlainTextFallback);
+                    break;
+
                 case MentionSegment mention:
                     // 按 "@昵称 " 形式保留语义
                     if (!string.IsNullOrEmpty(mention.DisplayName))
@@ -535,6 +539,9 @@ internal sealed class ResourceCollector(
             {
                 case QIncomingText text:
                     textBuf.Append(text.Text);
+                    break;
+                case QIncomingMarkdown markdown:
+                    textBuf.Append(markdown.Content);
                     break;
                 case QIncomingMention mention:
                     textBuf.Append('@').Append(mention.Name).Append(' ');

@@ -291,7 +291,7 @@ public sealed partial class AiChatPlugin
                 // 生成的文本文件只能交给 send_file 发出，没有 send_file 时也不提供。
                 using var createFile = sendFile is null ? null : new CreateTextFileTool(downloads);
                 using var conversationSet = _config.ToolUse.Enabled && _config.ToolUse.ConversationTools
-                    ? new ConversationToolSet(Context, message, downloads, _fetcher.DownloadImageAsync, m => FormatGroupLine(m, selfName)) : null;
+                    ? new ConversationToolSet(Context, message, downloads, _fetcher.DownloadImageAsync, m => FormatGroupLine(m, selfName, maxChars: 12000)) : null;
                 var conversationReads = conversationSet is null ? Array.Empty<IChatTool>() : new[] { conversationSet.Avatar, conversationSet.Message };
                 var mentionUser = conversationSet?.Mention;
                 using var pokeUser = conversationSet?.Poke;
@@ -400,7 +400,7 @@ public sealed partial class AiChatPlugin
                 var userTurn = new ChatTurn("user", userParts, userTimestamp.ToUnixTimeMilliseconds()) { MessageId = message.MessageId };
                 // 只附在本次请求里的内容单独成一条跟在用户消息后面：下一轮这条被换掉，用户消息本身和历史里保存的逐字节一致，
                 // 工具循环之后的下一轮也能接上第一次请求的缓存。
-                var requestExtras = new List<ChatPart> { SessionContext(message, selfName) };
+                var requestExtras = new List<ChatPart> { SessionContext(message, selfName, proactive is not null) };
                 // Persist only newly introduced group context, so later turns can reuse it without duplication.
                 if (proactive is not null) requestExtras.Add(new TextPart(proactive.Context));
                 else if (isGroup)
@@ -414,8 +414,10 @@ public sealed partial class AiChatPlugin
                     recent = GroupContext.NewLines(recent, historyTurns);
                     if (recent.Length > 0)
                     {
+                        // 群聊最近消息发生在当前消息之前：放在当前用户消息前面并加明确边界，
+                        // 避免模型被末尾的别人发言带偏而无视当前 @ 它的消息；整条 userTurn 落盘后仍与发送内容逐字节一致。
                         var contextPart = new TextPart(GroupContext.Header + recent);
-                        userTurn = userTurn with { Parts = [.. userTurn.Parts, contextPart] };
+                        userTurn = userTurn with { Parts = [contextPart, new TextPart("[群聊最近消息结束，以下为当前需要你回应的消息]"), .. userTurn.Parts] };
                         BotLog.Info($"[AiChat] 附带去重后 {CountLines(recent)} 条群消息");
                     }
                 }

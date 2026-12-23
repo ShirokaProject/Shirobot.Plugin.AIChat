@@ -93,12 +93,15 @@ public sealed partial class AiChatPlugin
         return result;
     }
 
-    private TextPart SessionContext(MessageEvent message, string selfName)
+    private TextPart SessionContext(MessageEvent message, string selfName, bool isProactive = false)
     {
         var identityTags = IdentityTags(message).TrimEnd();
+        var speaker = message.Member?.Nick ?? message.Sender.Name ?? DisplayUserId(message.Sender.Id);
         var context = message.IsDirect
             ? $"[会话上下文: 机器人={selfName}; 私聊; 用户={identityTags}{message.Sender.Name ?? DisplayUserId(message.Sender.Id)}/{DisplayUserId(message.Sender.Id)}]"
-            : $"[会话上下文: 机器人={selfName}; 群={message.Channel.Name ?? message.Channel.Id}/{message.Channel.Id}; 用户={identityTags}{message.Member?.Nick ?? message.Sender.Name ?? DisplayUserId(message.Sender.Id)}/{DisplayUserId(message.Sender.Id)}]";
+            : isProactive
+                ? $"[会话上下文: 机器人={selfName}; 群={message.Channel.Name ?? message.Channel.Id}/{message.Channel.Id}; 用户={identityTags}{speaker}/{DisplayUserId(message.Sender.Id)}]"
+                : $"[会话上下文: 机器人={selfName}; 群={message.Channel.Name ?? message.Channel.Id}/{message.Channel.Id}; 当前发言人={identityTags}{speaker}/{DisplayUserId(message.Sender.Id)}; 本次请回应当前发言人刚发的这条消息]";
         return new TextPart(context);
     }
 

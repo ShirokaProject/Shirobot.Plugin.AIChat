@@ -110,16 +110,16 @@ public sealed partial class AiChatPlugin
         return tags;
     }
 
-    private string FormatGroupLine(MessageEvent message, string? selfName = null)
+    private string FormatGroupLine(MessageEvent message, string? selfName = null, int maxChars = 300)
     {
         var name = message.Sender.Id == message.SelfId && selfName is not null
             ? selfName + "（你）" : message.Member?.Nick ?? message.Sender.Name ?? DisplayUserId(message.Sender.Id);
         return ProactiveTrigger.FormatLine(message.Timestamp, name + "(" + DisplayUserId(message.Sender.Id) + ")",
-            DescribeMessage(message), IdentityTags(message), message.MessageId);
+            DescribeMessage(message, maxChars), IdentityTags(message), message.MessageId, maxChars);
     }
 
     /// <summary>把消息段转成一行文字，图片等资源只保留类型。</summary>
-    private static string DescribeMessage(MessageEvent message)
+    private static string DescribeMessage(MessageEvent message, int maxMarkdownChars = 300)
     {
         var sb = new StringBuilder();
         foreach (var segment in message.Segments)
@@ -127,6 +127,9 @@ public sealed partial class AiChatPlugin
             sb.Append(segment switch
             {
                 TextSegment text => text.Text,
+                MarkdownSegment markdown => ClipMarkdown(
+                    !string.IsNullOrEmpty(markdown.Content) ? markdown.Content : markdown.PlainTextFallback,
+                    maxMarkdownChars),
                 MentionSegment mention => "@" + (mention.DisplayName ?? mention.UserId) + " ",
                 MentionAllSegment => "@全体成员 ",
                 ImageSegment => "[图片]",
@@ -138,12 +141,18 @@ public sealed partial class AiChatPlugin
                 RawSegment { Payload: QIncomingLightApp app } => QqCardText.Describe(app, brief: true),
                 RawSegment { Payload: QIncomingXml xml } => QqCardText.Describe(xml, brief: true),
                 RawSegment { Payload: QIncomingMarketFace face } => string.IsNullOrWhiteSpace(face.Summary) ? "[表情]" : $"[表情 {face.Summary.Trim().Trim('[', ']')}]",
-                RawSegment { Payload: QIncomingMarkdown markdown } => markdown.Content.Length > 300 ? markdown.Content[..300] + "…" : markdown.Content,
+                RawSegment { Payload: QIncomingMarkdown markdown } => ClipMarkdown(markdown.Content, maxMarkdownChars),
                 _ => "[消息]"
             });
         }
         var described = sb.ToString().Trim();
         return described.Length == 0 ? "[消息]" : described;
+    }
+
+    private static string ClipMarkdown(string? content, int maxChars)
+    {
+        if (string.IsNullOrEmpty(content)) return "";
+        return content.Length > maxChars ? content[..maxChars] + "…" : content;
     }
 
     private static int CountLines(string transcript) => transcript.Length == 0 ? 0 : transcript.Count(c => c == '\n') + 1;

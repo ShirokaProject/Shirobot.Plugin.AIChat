@@ -213,9 +213,9 @@ internal sealed class ProactiveTrigger
         (transcript.Length == 0 ? "" : "[群聊之前的消息，按时间顺序，仅供参考]\n" + transcript + "\n") +
         (fresh.Length == 0 ? "" : "[你上次看过之后的新消息]\n" + fresh + "\n") + prompt;
 
-    internal static string FormatLine(DateTimeOffset at, string name, string text, string identityTags = "", string? messageId = null) =>
+    internal static string FormatLine(DateTimeOffset at, string name, string text, string identityTags = "", string? messageId = null, int maxChars = 300) =>
         (string.IsNullOrEmpty(messageId) ? "" : "[消息 " + messageId + "] ") + identityTags +
-        (at == default ? "" : at.ToLocalTime().ToString("HH:mm") + " ") + name + ": " + Shorten(text, 300);
+        (at == default ? "" : at.ToLocalTime().ToString("HH:mm") + " ") + name + ": " + Shorten(text, maxChars);
 
     private GroupState GetState(string groupKey)
     {
