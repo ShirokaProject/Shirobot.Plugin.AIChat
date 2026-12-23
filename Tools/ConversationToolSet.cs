@@ -139,14 +139,43 @@ internal sealed class ConversationToolSet(IBotContext bot, MessageEvent current,
         if (current.IsDirect) return "Mentions are only available in the current group/channel.";
         using var doc = JsonDocument.Parse(arguments);
         var root = doc.RootElement;
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("user_id", out var user) || user.ValueKind != JsonValueKind.String ||
-            !root.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String) return "user_id and text are required.";
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
+            return "text and user_id (or user_ids) are required.";
         var body = text.GetString()!;
         if (string.IsNullOrWhiteSpace(body) || body.Length > 2000) return "text must contain 1–2000 characters.";
-        var id = await ResolveAsync(user.GetString()!, ct).ConfigureAwait(false);
-        var key = id + "\n" + body;
+        var rawIds = new List<string>();
+        if (root.TryGetProperty("user_id", out var user) && user.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(user.GetString()))
+            rawIds.Add(user.GetString()!);
+        if (root.TryGetProperty("user_ids", out var users))
+        {
+            if (users.ValueKind != JsonValueKind.Array) return "user_ids must be an array of strings.";
+            foreach (var item in users.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+                    return "Each entry in user_ids must be a nonempty string.";
+                rawIds.Add(item.GetString()!);
+            }
+        }
+        if (rawIds.Count == 0) return "user_id and text are required.";
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in rawIds)
+        {
+            var resolved = await ResolveAsync(raw, ct).ConfigureAwait(false);
+            if (seen.Add(resolved)) ids.Add(resolved);
+        }
+        if (ids.Count > 20) return "At most 20 users may be mentioned in one message.";
+        var key = string.Join(",", ids) + "\n" + body;
         if (_sent.Contains(key)) return "This mention and text were already sent in this turn.";
-        var result = await bot.Message.SendMessageAsync(current.Channel, [new MentionSegment(id), new TextSegment(" " + body)], ct).ConfigureAwait(false);
+        List<MessageSegment> segments = [];
+        foreach (var id in ids)
+        {
+            if (segments.Count > 0) segments.Add(new TextSegment(" "));
+            segments.Add(new MentionSegment(id));
+        }
+        segments.Add(new TextSegment(" " + body));
+        var result = await bot.Message.SendMessageAsync(current.Channel, segments, ct).ConfigureAwait(false);
         if (!result.IsSuccess) return "Mention delivery failed; do not claim success.";
         _sent.Add(key);
         return "Mention and text sent successfully. Do not repeat this message in your final reply.";
@@ -292,7 +321,7 @@ internal sealed class ConversationToolSet(IBotContext bot, MessageEvent current,
     {
         public int MaxCallsPerTurn => int.MaxValue;
         public string SystemPrompt => Prompt;
-        public OpenAiTool Definition { get; } = new() { Function = new() { Name = "mention_user", Description = "Send a real mention of one user plus text to the current group/channel.", Parameters = new { type = "object", required = new[] { "user_id", "text" }, properties = new { user_id = new { type = "string" }, text = new { type = "string" } } } } };
+        public OpenAiTool Definition { get; } = new() { Function = new() { Name = "mention_user", Description = "Send a real mention of one or more users plus text in a single message to the current group/channel.", Parameters = new { type = "object", required = new[] { "text" }, properties = new { user_id = new { type = "string", description = "Single recipient user ID." }, user_ids = new { type = "array", items = new { type = "string" }, description = "Multiple recipient user IDs to mention together in one message." }, text = new { type = "string" } } } } };
         public async Task<string> ExecuteAsync(string arguments, CancellationToken ct = default)
         {
             try { return await owner.MentionAsync(arguments, ct).ConfigureAwait(false); }
